@@ -1,0 +1,72 @@
+#pragma once
+
+#include <windows.h>
+
+#include "imgui.h"
+#include "imgui_internal.h"
+
+#ifdef FR_LAZER
+#include "lazer/features/difficulty.h"
+#else
+#include "legacy/features/difficulty.h"
+#endif // FR_LAZER
+
+#include "memory.h"
+#include "freedom.h"
+#include "ui/debug_log.h"
+
+extern int cfg_font_size;
+extern int cfg_spins_per_minute;
+extern bool cfg_mod_menu_visible;
+extern float cfg_fraction_modifier;
+extern bool cfg_replay_enabled;
+extern bool cfg_replay_aim;
+extern bool cfg_replay_keys;
+extern bool cfg_replay_hardrock;
+extern int cfg_relax_style;
+extern bool cfg_relax_lock;
+extern float cfg_relax_timing_spread;
+extern bool cfg_relax_check_pos;
+extern bool cfg_relax_alt_streams;
+extern bool cfg_relax_human_alt;
+extern float cfg_relax_alt_singletap_bias;
+extern float cfg_relax_alt_threshold_ms;
+extern int cfg_relax_dominant_key;
+extern bool cfg_aimbot_lock;
+extern bool cfg_aimbot_idle_wander;
+extern int cfg_aimbot_idle_style;
+extern float cfg_aimbot_idle_rest_bias;
+extern float cfg_aimbot_wander_speed;
+extern float cfg_aimbot_arc_strength;
+extern float cfg_aimbot_random_offset;
+extern bool cfg_jumping_window;
+extern bool cfg_score_multiplier_enabled;
+extern float cfg_score_multiplier_value;
+extern bool cfg_drpc_enabled;
+extern bool cfg_flashlight_enabled;
+extern bool cfg_timewarp_enabled;
+extern double cfg_timewarp_playback_rate;
+extern bool cfg_hidden_remover_enabled;
+extern bool cfg_show_debug_log;
+extern bool cfg_pp_counter_enabled;
+extern bool cfg_pp_show_details;
+extern float cfg_pp_hud_x;
+extern float cfg_pp_hud_y;
+extern float cfg_pp_hud_scale;
+extern float cfg_pp_hud_opacity;
+extern int cfg_pp_hud_theme;
+extern bool cfg_pp_show_map_stats;
+extern bool cfg_pp_show_acc_ur;
+extern bool cfg_pp_show_hits;
+extern bool cfg_pp_decimals;
+
+extern char cfg_drpc_state[512];
+extern char cfg_drpc_large_text[512];
+extern char cfg_drpc_small_text[512];
+extern wchar_t drpc_state_wchar[512];
+extern wchar_t drpc_large_text_wchar[512];
+extern wchar_t drpc_small_text_wchar[512];
+
+const char *get_imgui_ini_filename(HMODULE hMod);
+void set_imgui_ini_handler();
+void draw_aimbot_idle_settings_ui();

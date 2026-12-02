@@ -1,0 +1,20 @@
+# Build outputs
+*.obj
+*.dll
+*.exe
+*.pdb
+*.ilk
+*.tlh
+/*.lib
+/*.exp
+nob.exe.old
+
+# IDE / Editor
+.vs/
+.vscode/
+
+# Local runtime & personal files
+config.ini
+imgui.ini
+accounts_history.txt
+logs/
