@@ -235,7 +235,10 @@ int main(int argc, char **argv)
         cxx = default_cxx;
 
     String_Builder file = {0};
-    if (read_entire_file(".git/refs/heads/master", &file) && file.count >= 7) {
+    const char *head_ref = file_exists(".git/refs/heads/main")
+        ? ".git/refs/heads/main"
+        : (file_exists(".git/refs/heads/master") ? ".git/refs/heads/master" : 0);
+    if (head_ref && read_entire_file(head_ref, &file) && file.count >= 7) {
         memcpy(git_commit_hash, file.items, 7);
     }
 
