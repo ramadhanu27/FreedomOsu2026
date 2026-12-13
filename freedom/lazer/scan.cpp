@@ -29,16 +29,19 @@ static bool patch_rva_boundcheck()
         return false;
     }
     _MEMORY_BASIC_INFORMATION mbi;
-    for (uint8_t *p = (uint8_t *)(coreclr_dll_base + 0x10000); VirtualQuery(p, &mbi, sizeof(mbi)) && p < (uint8_t *)(coreclr_dll_base + 0x3FFFF); p += mbi.RegionSize)
+    constexpr auto test_rdi { pattern::build<"F6 46 14 01"> };
+    for (uint8_t *p = (uint8_t *)(coreclr_dll_base + 0x1000); VirtualQuery(p, &mbi, sizeof(mbi)) && p < (uint8_t *)(coreclr_dll_base + 0x400000); p += mbi.RegionSize)
     {
         if (mbi.State != MEM_COMMIT || mbi.Protect != PAGE_EXECUTE_READ)
             continue;
 
-        for (SIZE_T idx = 0; idx != mbi.RegionSize; ++idx)
+        if (mbi.RegionSize < 32 + test_rdi.size())
+            continue;
+
+        for (SIZE_T idx = 32; idx + test_rdi.size() <= mbi.RegionSize; ++idx)
         {
             uint8_t *opcodes = (uint8_t *)((uintptr_t)mbi.BaseAddress + idx);
             constexpr auto cmp_rax { pattern::build<"48 83 38 00"> };
-            constexpr auto test_rdi { pattern::build<"F6 46 14 01"> };
             if (pattern::find<test_rdi>({ opcodes, test_rdi.size() }))
             {
                 for (int cmp_rax_idx = 6; cmp_rax_idx < 32; ++cmp_rax_idx)
@@ -66,9 +69,13 @@ static void scan_for_code_starts()
         if (mbi.State != MEM_COMMIT || mbi.Protect != PAGE_EXECUTE_READ)
             continue;
 
-        for (SIZE_T idx = 0; idx != mbi.RegionSize / alignment; ++idx)
+        if (mbi.RegionSize < on_beatmap_changed_sig.size())
+            continue;
+
+        const SIZE_T max_offset = mbi.RegionSize - on_beatmap_changed_sig.size();
+        for (SIZE_T offset = 0; offset <= max_offset; offset += alignment)
         {
-            uint8_t *opcodes = (uint8_t *)((uintptr_t)mbi.BaseAddress + idx * alignment);
+            uint8_t *opcodes = (uint8_t *)((uintptr_t)mbi.BaseAddress + offset);
             PATTERN_SCAN(on_beatmap_changed_ptr, on_beatmap_changed_sig, opcodes);
             if (all_code_starts_found())
                 return;
@@ -80,7 +87,10 @@ void init_hooks()
 {
     uintptr_t osu_game_dll_base = GetModuleBaseAddress(L"osu.Game.dll");
     if (!osu_game_dll_base)
+    {
         FR_ERROR("GetModuleBaseAddress osu.Game.dll");
+        return;
+    }
 
     // NOTE(Ciremun): IL patches
     if (patch_rva_boundcheck())

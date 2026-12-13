@@ -200,10 +200,10 @@ static void colored_if_null(const char *label, uintptr_t ptr, bool draw_label = 
 
 static inline bool SliderFloat(const char* label, float* v, float v_min, float v_max, const char* format = "%.3f", ImGuiSliderFlags flags = 0)
 {
-    ImGui::PushItemWidth(ImGui::GetFontSize() * 11.5f);
+    ImGui::PushItemWidth(ImGui::GetFontSize() * 13.5f);
     bool value_changed = ImGui::SliderFloat(label, v, v_min, v_max, format, flags);
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Ctrl + Klik untuk ketik angka, atau pakai - / +");
+        ImGui::SetTooltip("Ctrl + Klik untuk ketik angka, atau pakai tombol - / +");
     ImGui::PopItemWidth();
 
     float range = v_max - v_min;
@@ -235,7 +235,7 @@ static inline bool SliderFloat(const char* label, float* v, float v_min, float v
     return value_changed;
 }
 
-static void parameter_slider(uintptr_t selected_song_ptr, DifficultySetting *p)
+static void parameter_slider(uintptr_t selected_song_ptr, DifficultySetting *p, const char *help_desc = nullptr)
 {
     const char *fmt;
     if (!p->found)
@@ -283,6 +283,8 @@ static void parameter_slider(uintptr_t selected_song_ptr, DifficultySetting *p)
     ImGui::PopID();
     if (!p->found)
         ImGui::EndDisabled();
+    if (help_desc)
+        draw_help_marker(help_desc);
     ImGui::Dummy(ImVec2(0.0f, 5.0f));
 }
 
@@ -383,11 +385,24 @@ void update_ui()
 
     if (menu_open)
     {
-        ImGui::SetNextWindowPos(ImVec2(bar_pos.x, bar_pos.y + bar_height + 6.0f), ImGuiCond_Always);
+        const float fs = ImGui::GetFontSize();
+        const ImVec2 disp = ImGui::GetIO().DisplaySize;
+        const float sidebar_w = fs * 7.2f;
+        const float max_content_w = (disp.x > 260.0f) ? (disp.x * 0.88f - sidebar_w - 44.0f) : (fs * 30.0f);
+        const float content_w = ImClamp(fs * 30.0f, 340.0f, (max_content_w > 340.0f) ? max_content_w : 340.0f);
+        const float max_menu_h = (disp.y > 260.0f) ? (disp.y - bar_pos.y - bar_height - 24.0f) : (fs * 19.5f);
+        const float menu_h = ImClamp(fs * 19.5f, 260.0f, (max_menu_h > 260.0f) ? max_menu_h : 260.0f);
+
+        const float total_est_w = sidebar_w + content_w + 32.0f;
+        float menu_x = bar_pos.x;
+        if (disp.x > 260.0f && menu_x + total_est_w > disp.x - 8.0f)
+            menu_x = (disp.x - total_est_w - 8.0f > 8.0f) ? (disp.x - total_est_w - 8.0f) : 8.0f;
+
+        ImGui::SetNextWindowPos(ImVec2(menu_x, bar_pos.y + bar_height + 6.0f), ImGuiCond_Always);
         ImGui::Begin("##freedom_menu", 0, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize);
         static MenuTab selected_tab = MenuTab::Difficulty;
 
-        ImGui::BeginChild("##sidebar", ImVec2(ImGui::GetFontSize() * 6.5f, ImGui::GetFontSize() * 14.5f), true);
+        ImGui::BeginChild("##sidebar", ImVec2(sidebar_w, menu_h), true);
 
         const auto update_tab = [](const char *tab_name, MenuTab tab_type, bool highlight = false)
         {
@@ -417,7 +432,7 @@ void update_ui()
         selected_replay_offset ? update_tab("Replay", MenuTab::Replay, cfg_replay_enabled) : inactive_tab("Replay");
 
         update_tab("Mods", MenuTab::Mods, cfg_flashlight_enabled || cfg_hidden_remover_enabled || cfg_score_multiplier_enabled);
-        update_tab("Misc", MenuTab::Misc, cfg_drpc_enabled);
+        update_tab("Misc", MenuTab::Misc, cfg_drpc_enabled || cfg_pp_counter_enabled);
         update_tab("About", MenuTab::About);
 
         ImGui::Separator();
@@ -430,7 +445,7 @@ void update_ui()
         ImGui::EndChild(); // sidebar
         ImGui::SameLine();
 
-        ImGui::BeginChild("##tab_content", ImVec2(ImGui::GetFontSize() * 20.5f, ImGui::GetFontSize() * 14.5f), true);
+        ImGui::BeginChild("##tab_content", ImVec2(content_w, menu_h), true);
 
         const char *tab_titles[] = { "Difficulty", "Relax", "Aimbot", "Timewarp", "Replay", "Mods", "Misc", "About", "Debug" };
         ImGui::TextColored(ImVec4(1.00f, 0.45f, 0.70f, 1.00f), "%s", tab_titles[(int)selected_tab]);
@@ -438,14 +453,16 @@ void update_ui()
         ImGui::Dummy(ImVec2(0.0f, 2.0f));
         if (selected_tab == MenuTab::Difficulty)
         {
+            draw_tab_subtitle("Ubah AR, CS, atau OD beatmap secara lokal tanpa mengedit file map. Centang kotak di kanan untuk mengunci nilai.");
             ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetFontSize() * .25f, ImGui::GetFontSize() * .25f));
-            parameter_slider(selected_song_ptr, &ar_setting);
-            parameter_slider(selected_song_ptr, &cs_setting);
-            parameter_slider(selected_song_ptr, &od_setting);
+            parameter_slider(selected_song_ptr, &ar_setting, "Approach Rate (AR): kecepatan muncul & menyusutnya approach circle.\nMakin besar = makin cepat muncul (mis. 9.0 - 10.0). Otomatis ikut dikompensasi saat DT.");
+            parameter_slider(selected_song_ptr, &cs_setting, "Circle Size (CS): ukuran lingkaran beatmap.\nMakin kecil angka = lingkaran makin besar & mudah diklik (mis. CS 3.5 - 4.5).");
+            parameter_slider(selected_song_ptr, &od_setting, "Overall Difficulty (OD): ketatnya jendela akurasi 300/100/50.\nMakin kecil angka = lebih mudah dapat 300.");
             ImGui::PopStyleVar();
         }
         if (selected_tab == MenuTab::Relax)
         {
+            draw_tab_subtitle("Otomatis menekan tombol klik sesuai ritme beatmap. Arahkan mouse ke (?) di tiap opsi untuk panduan setting.");
             if (ImGui::Checkbox("Enable", &cfg_relax_lock))
             {
                 if (!cfg_relax_lock)
@@ -453,147 +470,71 @@ void update_ui()
                 cfg_relax_lock ? enable_notify_hooks() : disable_notify_hooks();
                 ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
             }
+            draw_help_marker("Aktifkan/matikan fitur auto-tap Relax.");
             ImGui::SameLine();
             if (ImGui::Checkbox("Check Cursor Position", &cfg_relax_check_pos))
                 ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+            draw_help_marker("Hanya menekan tombol jika kursor benar-benar berada di dalam lingkaran.\nRekomendasi: AKTIF agar tidak mengetuk angin dan tetap selaras dengan Aimbot.");
 
-            ImGui::Dummy(ImVec2(0.0f, 3.0f));
-            ImGui::PushItemWidth(ImGui::CalcTextSize("X").x * 1.85f);
-            ImGui::InputText("Left Click",  left_click,  2, ImGuiInputTextFlags_CharsUppercase | ImGuiInputTextFlags_AutoSelectAll);
-            ImGui::SameLine();
-            ImGui::InputText("Right Click", right_click, 2, ImGuiInputTextFlags_CharsUppercase | ImGuiInputTextFlags_AutoSelectAll);
-            ImGui::PopItemWidth();
+            if (ImGui::Checkbox("Auto-Hold Sliders & Spinners", &cfg_relax_hold_sliders))
+                ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+            draw_help_marker("Otomatis menahan tombol selama slider & spinner (termasuk pelepasan tail sedikit lebih awal yang natural).\nMatikan jika ingin menahan slider sendiri.");
 
-            ImGui::Dummy(ImVec2(0.0f, 3.0f));
-            const char *dominant_items[] = { "Left Click", "Right Click" };
-            ImGui::PushItemWidth(ImGui::GetFontSize() * 8.0f);
-            if (ImGui::BeginCombo("Dominant Key", dominant_items[ImClamp(cfg_relax_dominant_key, 0, 1)]))
-            {
-                for (int i = 0; i < 2; i++)
-                {
-                    const bool is_selected = (cfg_relax_dominant_key == i);
-                    if (ImGui::Selectable(dominant_items[i], is_selected))
-                    {
-                        cfg_relax_dominant_key = i;
-                        ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
-                    }
-                    if (is_selected)
-                        ImGui::SetItemDefaultFocus();
-                }
-                ImGui::EndCombo();
-            }
-            ImGui::PopItemWidth();
+            draw_relax_shared_settings_ui(false, left_click, right_click);
 
             ImGui::Dummy(ImVec2(.0f, 4.f));
-            if (ImGui::RadioButton("SingleTap", &cfg_relax_style, 's'))
-            {
-                FR_INFO("SingleTap Mode");
-                ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
-            }
-            ImGui::SameLine();
-            if (ImGui::RadioButton("Alternate", &cfg_relax_style, 'a'))
-            {
-                FR_INFO("Alternate Mode");
-                ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
-            }
-
-            ImGui::Dummy(ImVec2(.0f, 4.f));
-            SliderFloat("##relax_timing_spread", &cfg_relax_timing_spread, 0.0f, 60.0f, "Timing Spread: %.0f ms");
-            if (ImGui::IsItemDeactivatedAfterEdit())
-                ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
-
-            const auto draw_alt_threshold_slider = [](const char *id, const char *fmt, const char *desc)
-            {
-                SliderFloat(id, &cfg_relax_alt_threshold_ms, 110.0f, 260.0f, fmt);
-                if (ImGui::IsItemDeactivatedAfterEdit())
-                    ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
-                ImGui::SameLine();
-                ImGui::TextDisabled("(?)");
-                if (ImGui::IsItemHovered())
-                {
-                    const int bpm_1_4 = (int)(15000.0f / cfg_relax_alt_threshold_ms + 0.5f);
-                    const int bpm_1_2 = (int)(30000.0f / cfg_relax_alt_threshold_ms + 0.5f);
-                    ImGui::SetTooltip("%s <= %.0f ms\n(~%d BPM 1/4 stream | ~%d BPM 1/2 jump)", desc, cfg_relax_alt_threshold_ms, bpm_1_4, bpm_1_2);
-                }
-            };
-
-            ImGui::Dummy(ImVec2(.0f, 4.f));
-            if (cfg_relax_style == 'a')
-            {
-                if (ImGui::Checkbox("Humanize Alternate (Mix SingleTap)", &cfg_relax_human_alt))
-                    ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
-
-                if (cfg_relax_human_alt)
-                {
-                    SliderFloat("##relax_alt_mix", &cfg_relax_alt_singletap_bias, 0.0f, 100.0f, "SingleTap Mix: %.0f%%");
-                    if (ImGui::IsItemDeactivatedAfterEdit())
-                        ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
-
-                    draw_alt_threshold_slider("##relax_alt_threshold", "Always Alt Under: %.0f ms", "Wajib alternate jika jarak note");
-                }
-            }
-            else
-            {
-                if (ImGui::Checkbox("Auto-Alt Streams", &cfg_relax_alt_streams))
-                    ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
-
-                if (cfg_relax_alt_streams)
-                    draw_alt_threshold_slider("##relax_stream_gap", "Stream Gap: %.0f ms", "Otomatis alternate saat jarak note");
-            }
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            ImGui::TextWrapped("Last Off: %+d ms | Mode: %s | Key: %c",
+                g_legacy_relax_last_offset_ms,
+                (cfg_relax_style == 's') ? "SingleTap" : "Alternate",
+                g_legacy_relax_last_key ? g_legacy_relax_last_key : 'Z');
+            ImGui::PopStyleColor();
         }
         if (selected_tab == MenuTab::Aimbot)
         {
+            draw_tab_subtitle("Auto-aim bergaya pen tablet (mengalir halus mengikuti AR & tempo lagu, otomatis snappy di jump cepat).");
             if (ImGui::Checkbox("Enable", &cfg_aimbot_lock))
             {
                 cfg_aimbot_lock ? enable_notify_hooks() : disable_notify_hooks();
                 ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
             }
-            ImGui::Dummy(ImVec2(0.0f, 5.0f));
+            draw_help_marker("Aktifkan/matikan auto-aim kursor. Otomatis nonaktif saat Alt-Tab atau menu F11 terbuka.");
+            ImGui::Dummy(ImVec2(0.0f, 4.0f));
             SliderFloat("##fraction_modifier", &cfg_fraction_modifier, .01f, 5.f, "Cursor Delay: %.2f");
             if (ImGui::IsItemDeactivatedAfterEdit())
                 ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+            draw_help_marker("Mengatur kehalusan & kecepatan pendekatan kursor ke circle:\n- 0.20 - 0.50: cepat & snappy (flick singkat)\n- 0.80 - 2.00: mengalir halus seimbang\n- 3.00 - 5.00: mengalir sangat halus mengikuti approach circle di map pelan (otomatis tetap cepat di map rapat/DT)");
             ImGui::Dummy(ImVec2(.0f, .5f));
-            ImGui::PushItemWidth(ImGui::GetFontSize() * 12.f);
-            ImGui::SliderInt("##spins_per_minute", &cfg_spins_per_minute, 0, 600, "Spins Per Minute: %d");
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Set To Zero To Disable (Ctrl+Klik untuk ketik)");
-            ImGui::PopItemWidth();
-            if (ImGui::IsItemDeactivatedAfterEdit())
-                ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
-            ImGui::SameLine();
-            if (ImGui::Button("-##spm_minus"))
-            {
-                cfg_spins_per_minute = (cfg_spins_per_minute >= 10) ? (cfg_spins_per_minute - 10) : 0;
-                ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("+##spm_plus"))
-            {
-                cfg_spins_per_minute = (cfg_spins_per_minute <= 590) ? (cfg_spins_per_minute + 10) : 600;
-                ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
-            }
+            draw_aimbot_spinner_settings_ui();
             ImGui::Dummy(ImVec2(0.0f, 5.0f));
             draw_aimbot_idle_settings_ui();
             ImGui::Dummy(ImVec2(.0f, .5f));
             SliderFloat("##aimbot_arc", &cfg_aimbot_arc_strength, 0.0f, 0.25f, "Curve Strength: %.2f");
             if (ImGui::IsItemDeactivatedAfterEdit())
                 ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+            draw_help_marker("Besar lengkungan alami mengikuti poros pergelangan tangan.\n0.00 = lurus | Rekomendasi pen tablet: 0.08 - 0.16.");
             ImGui::Dummy(ImVec2(.0f, .5f));
             SliderFloat("##aimbot_offset", &cfg_aimbot_random_offset, 0.0f, 25.0f, "Random Offset: %.1f");
             if (ImGui::IsItemDeactivatedAfterEdit())
                 ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+            draw_help_marker("Acakan titik mendarat di dalam lingkaran agar tidak selalu mengunci tepat di pixel tengah (otomatis dibatasi aman sesuai CS).\nRekomendasi: 5.0 - 9.0.");
+            ImGui::Dummy(ImVec2(0.0f, 5.0f));
+            draw_aimbot_tablet_settings_ui();
         }
         if (selected_tab == MenuTab::Timewarp)
         {
+            draw_tab_subtitle("Ubah kecepatan pemutaran lagu & gameplay secara bebas (lebih lambat atau lebih cepat).");
             if (ImGui::Checkbox("Enable", &cfg_timewarp_enabled))
             {
                 cfg_timewarp_enabled ? enable_timewarp_hooks() : disable_timewarp_hooks();
                 ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
             }
+            draw_help_marker("Aktifkan pengubah kecepatan gameplay Timewarp.");
             ImGui::Dummy(ImVec2(0.0f, 5.0f));
             static double p_min = 0.1;
             static double p_max = 2.0;
             static double timewarp_playback_rate = cfg_timewarp_playback_rate / 100.0;
-            ImGui::PushItemWidth(ImGui::GetFontSize() * 12.f);
+            ImGui::PushItemWidth(ImGui::GetFontSize() * 13.5f);
             if (ImGui::SliderScalar("##timewarp_scale", ImGuiDataType_Double, &timewarp_playback_rate, &p_min, &p_max, "Timewarp Scale: %.2lf"))
                 cfg_timewarp_playback_rate = timewarp_playback_rate * 100.0;
             ImGui::PopItemWidth();
@@ -613,36 +554,39 @@ void update_ui()
                 cfg_timewarp_playback_rate = timewarp_playback_rate * 100.0;
                 ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
             }
+            draw_help_marker("Skala kecepatan pemutaran:\n- 0.75 = setara HalfTime (lambat)\n- 1.00 = kecepatan normal\n- 1.50 = setara DoubleTime (cepat)");
         }
         if (selected_tab == MenuTab::Replay)
         {
-            ImGui::Text("%s", current_replay.song_name_u8);
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Selected Replay");
-            ImGui::Text("%s - %.2f%% - %ux - %s", current_replay.author, current_replay.accuracy, current_replay.combo, current_replay.mods);
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Player, Accuracy, Mods");
+            draw_tab_subtitle("Putar ulang data kursor dan/atau tombol dari file replay yang dipilih di osu!.");
+            ImGui::TextWrapped("%s", current_replay.song_name_u8);
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Beatmap replay yang sedang terpilih");
+            ImGui::TextWrapped("%s - %.2f%% - %ux - %s", current_replay.author, current_replay.accuracy, current_replay.combo, current_replay.mods);
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Pemain, Akurasi, Combo, dan Mods replay");
             ImGui::Dummy(ImVec2(.0f, 2.f));
             if (ImGui::Checkbox("Enable", &cfg_replay_enabled))
             {
                 cfg_replay_enabled ? enable_replay_hooks() : disable_replay_hooks();
                 ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
             }
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Usage: Open Replay Preview in-game to Select a Replay");
-            ImGui::SameLine(ImGui::GetFontSize() * 8.f);
+            draw_help_marker("Cara pakai: buka Replay Preview di dalam osu! terlebih dahulu agar data replay terbaca, lalu aktifkan Enable.");
+            ImGui::SameLine(ImGui::GetFontSize() * 10.f);
             if (!cfg_replay_enabled)
                 ImGui::BeginDisabled();
             if (ImGui::Checkbox("Hardrock", &cfg_replay_hardrock))         current_replay.toggle_hardrock();
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Convert Replay to/from Hardrock");
+            draw_help_marker("Balik sumbu vertikal (Y) replay agar cocok antara mode Normal dan HardRock.");
             ImGui::Dummy(ImVec2(.0f, 2.f));
             if (ImGui::Checkbox("Replay Aim", &cfg_replay_aim))            ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Aim According to Replay Data");
-            ImGui::SameLine(ImGui::GetFontSize() * 8.f);
+            draw_help_marker("Gerakkan kursor mengikuti rekaman replay.");
+            ImGui::SameLine(ImGui::GetFontSize() * 10.f);
             if (ImGui::Checkbox("Replay Keys", &cfg_replay_keys))          ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Press Keys According to Replay Data");
+            draw_help_marker("Tekan tombol klik mengikuti rekaman replay.");
             if (!cfg_replay_enabled)
                 ImGui::EndDisabled();
         }
         if (selected_tab == MenuTab::Mods)
         {
+            draw_tab_subtitle("Hapus efek visual mod tertentu (FL/HD) atau ubah pengali skor lokal.");
             uintptr_t unmod_flashlight_found = update_flashlight_code_start;
             if (!unmod_flashlight_found)
                 ImGui::BeginDisabled();
@@ -651,6 +595,7 @@ void update_ui()
                 cfg_flashlight_enabled ? enable_flashlight_hooks() : disable_flashlight_hooks();
                 ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
             }
+            draw_help_marker("Menghapus lingkaran gelap saat bermain dengan mod Flashlight (FL).");
             if (!unmod_flashlight_found)
                 ImGui::EndDisabled();
             ImGui::Dummy(ImVec2(.0f, 5.f));
@@ -662,6 +607,7 @@ void update_ui()
                 cfg_hidden_remover_enabled ? enable_hidden_remover_hooks() : disable_hidden_remover_hooks();
                 ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
             }
+            draw_help_marker("Menampilkan lingkaran tetap terlihat normal meski mod Hidden (HD) aktif.");
             if (!unmod_hidden_found)
                 ImGui::EndDisabled();
             ImGui::Dummy(ImVec2(.0f, 5.f));
@@ -669,7 +615,7 @@ void update_ui()
             if (!score_multiplier_found)
                 ImGui::BeginDisabled();
             ImGui::Text("Score Multiplier");
-            ImGui::Dummy(ImVec2(.0f, 5.f));
+            ImGui::Dummy(ImVec2(.0f, 3.f));
             ImGui::PushID(70);
             if (ImGui::Checkbox("Enable", &cfg_score_multiplier_enabled))
             {
@@ -677,13 +623,14 @@ void update_ui()
                 ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
             }
             ImGui::PopID();
-            ImGui::Dummy(ImVec2(.0f, 5.f));
+            draw_help_marker("Aktifkan pengali skor kustom secara lokal.");
+            ImGui::Dummy(ImVec2(.0f, 3.f));
             if (!cfg_score_multiplier_enabled)
                 ImGui::BeginDisabled();
             SliderFloat("##score_multiplier", &cfg_score_multiplier_value, .0f, 100.f, "Score Multiplier: %.0f");
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Hold Ctrl To Set a Custom Value");
             if (ImGui::IsItemDeactivatedAfterEdit())
                 ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+            draw_help_marker("Besar pengali skor (Ctrl + Klik untuk ketik angka kustom).");
             if (!cfg_score_multiplier_enabled)
                 ImGui::EndDisabled();
             if (!score_multiplier_found)
@@ -691,45 +638,50 @@ void update_ui()
         }
         if (selected_tab == MenuTab::Misc)
         {
+            draw_tab_subtitle("Pengaturan tampilan menu, Discord RPC, Live PP Counter (tosu), serta Account Guard.");
             ImGui::Text("Discord RPC Settings");
-            ImGui::Dummy(ImVec2(.0f, 5.f));
+            ImGui::Dummy(ImVec2(.0f, 3.f));
 
             if (ImGui::Checkbox("Enable", &cfg_drpc_enabled))
             {
                 cfg_drpc_enabled ? enable_drpc_hooks() : disable_drpc_hooks();
                 ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
             }
+            draw_help_marker("Ubah teks status aktivitas osu! yang tampil di profil Discord Anda.");
 
-            ImGui::Dummy(ImVec2(.0f, 5.f));
+            ImGui::Dummy(ImVec2(.0f, 4.f));
 
             if (!cfg_drpc_enabled)
             {
                 ImGui::PushItemFlag(ImGuiItemFlags_Disabled, true);
                 ImGui::PushStyleColor(ImGuiCol_Text, ITEM_DISABLED);
             }
-            ImGui::PushItemWidth(ImGui::GetFontSize() * 16.f);
+            ImGui::PushItemWidth(ImGui::GetFontSize() * 17.f);
             if (ImGui::InputTextEx("##rpc_state", "State", cfg_drpc_state, 512, ImVec2(0, 0), ImGuiInputTextFlags_None))
             {
                 ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
                 set_discord_rpc_str(drpc_state_wchar, cfg_drpc_state, &drpc_state_string_ptr, &drpc_state_string_gc_handle);
             }
+            draw_help_marker("Teks baris status utama di Discord Rich Presence.");
             if (ImGui::InputTextEx("##rpc_large_text", "Large Text", cfg_drpc_large_text, 512, ImVec2(0, 0), ImGuiInputTextFlags_None))
             {
                 ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
                 set_discord_rpc_str(drpc_large_text_wchar, cfg_drpc_large_text, &drpc_large_text_string_ptr, &drpc_large_text_string_gc_handle);
             }
+            draw_help_marker("Teks tooltip saat ikon besar di Discord diarahkan kursor.");
             if (ImGui::InputTextEx("##rpc_small_text", "Small Text", cfg_drpc_small_text, 512, ImVec2(0, 0), ImGuiInputTextFlags_None))
             {
                 ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
                 set_discord_rpc_str(drpc_small_text_wchar, cfg_drpc_small_text, &drpc_small_text_string_ptr, &drpc_small_text_string_gc_handle);
             }
+            draw_help_marker("Teks tooltip saat ikon kecil di Discord diarahkan kursor.");
             if (!cfg_drpc_enabled)
             {
                 ImGui::PopStyleColor();
                 ImGui::PopItemFlag();
             }
 
-            ImGui::Dummy(ImVec2(.0f, 10.f));
+            ImGui::Dummy(ImVec2(.0f, 8.f));
 
             static char preview_font_size[16] = {0};
             stbsp_snprintf(preview_font_size, 16, "Font Size: %dpx", (int)ImGui::GetFontSize());
@@ -754,15 +706,18 @@ void update_ui()
                 ImGui::EndCombo();
             }
             ImGui::PopItemWidth();
-            ImGui::Dummy(ImVec2(.0f, 10.f));
+            draw_help_marker("Ukuran huruf seluruh menu Freedom (16px - 30px). Lebar menu otomatis menyesuaikan layar.");
+            ImGui::Dummy(ImVec2(.0f, 8.f));
             if (ImGui::Button("Rescan Memory"))
             {
                 destroy_hooks_except_swap();
                 CloseHandle(CreateThread(0, 0, (LPTHREAD_START_ROUTINE)init_hooks, 0, 0 ,0));
             }
+            draw_help_marker("Pindai ulang alamat memori osu! jika ada tab/fitur yang berwarna merah (tidak aktif).");
             ImGui::SameLine(.0f, ImGui::GetFontSize());
             if (ImGui::Button("Unload DLL"))
                 unload_dll();
+            draw_help_marker("Melepas Freedom dari proses osu! dengan aman tanpa menutup game.");
 
             ImGui::Dummy(ImVec2(.0f, 8.f));
             ImGui::Separator();
@@ -770,33 +725,38 @@ void update_ui()
             ImGui::Dummy(ImVec2(.0f, 8.f));
             ImGui::Separator();
             ImGui::Text("Account Guard (Multi-Account Detector)");
+            draw_help_marker("Mendeteksi jika lebih dari 1 username osu! tercatat pada Client ID perangkat yang sama.");
             if (account_guard_multi_detected)
                 ImGui::TextColored(LOG_ERROR, "Status: Terdeteksi >1 akun di Client ID ini!");
             else
                 ImGui::TextColored(LOG_OK, "Status: Aman (1 akun tercatat)");
 
-            ImGui::Text("Client ID: %s", osu_client_id[0] ? osu_client_id : "Scanning...");
-            ImGui::Text("Username : %s", osu_username[0] ? osu_username : "Tidak terdeteksi");
+            ImGui::TextWrapped("Client ID: %s", osu_client_id[0] ? osu_client_id : "Scanning...");
+            ImGui::TextWrapped("Username : %s", osu_username[0] ? osu_username : "Tidak terdeteksi");
 
             if (account_manual_username[0] == '\0' && osu_username[0] != '\0')
                 snprintf(account_manual_username, sizeof(account_manual_username), "%s", osu_username);
 
-            ImGui::PushItemWidth(ImGui::GetFontSize() * 10.f);
+            ImGui::PushItemWidth(ImGui::GetFontSize() * 12.f);
             ImGui::InputText("##check_uname", account_manual_username, sizeof(account_manual_username));
             ImGui::PopItemWidth();
             ImGui::SameLine();
             if (ImGui::Button("Cek Bancho"))
                 check_bancho_account_status_async(account_manual_username, ImGui::GetIO().IniFilename);
+            draw_help_marker("Periksa status publik akun pada server Bancho (Normal / Restricted).");
 
             ImVec4 status_col = SILVER;
             if (account_bancho_status == BanchoStatus::Normal) status_col = LOG_OK;
             else if (account_bancho_status == BanchoStatus::Restricted) status_col = LOG_ERROR;
-            ImGui::TextColored(status_col, "Bancho: %s", account_bancho_status_text);
+            ImGui::PushStyleColor(ImGuiCol_Text, status_col);
+            ImGui::TextWrapped("Bancho: %s", account_bancho_status_text);
+            ImGui::PopStyleColor();
 
             ImGui::Text("Public IP: %s", account_public_ip);
             ImGui::SameLine();
             if (ImGui::Button("Refresh IP"))
                 check_public_ip_async();
+            draw_help_marker("Perbarui tampilan alamat IP publik saat ini.");
             ImGui::TextWrapped("Device   : %s", account_device_info);
 
             const auto &records = get_account_guard_records();
@@ -809,10 +769,12 @@ void update_ui()
             }
             if (ImGui::Button("Clear History"))
                 clear_account_guard_history(ImGui::GetIO().IniFilename);
+            draw_help_marker("Hapus daftar riwayat akun yang tersimpan oleh Account Guard.");
             ImGui::Dummy(ImVec2(.0f, 5.f));
         }
         if (selected_tab == MenuTab::About)
         {
+            draw_tab_subtitle("Informasi versi dan kredit Freedom.");
             ImGui::Text("Ciremun's Freedom " FR_VERSION);
             ImGui::Dummy(ImVec2(0.0f, 5.0f));
             ImGui::Text("Special Thanks to Maple Syrup");

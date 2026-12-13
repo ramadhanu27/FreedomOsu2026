@@ -17,6 +17,7 @@ extern BeatmapData current_beatmap;
 extern ReplayData current_replay;
 
 void process_hitobject();
+float get_beatmap_playback_rate();
 bool scene_is_game(Scene *current_scene_ptr);
 bool is_playing(uintptr_t audio_time_ptr);
 bool is_replay_mode(uintptr_t osu_manager_ptr);

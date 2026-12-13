@@ -1,7 +1,10 @@
 #include "ui/config.h"
+#include "stb_sprintf.h"
 
 int cfg_font_size = 30;
 int cfg_spins_per_minute = 300;
+float cfg_spinner_radius = 22.0f;  // 14..65 pf (22 = tight pro pen-tablet spin)
+int cfg_spinner_direction = 0;     // 0: CCW (Counter-Clockwise), 1: CW (Clockwise)
 bool cfg_mod_menu_visible = true;
 float cfg_fraction_modifier = .5f;
 bool cfg_replay_enabled = false;
@@ -18,12 +21,24 @@ double cfg_timewarp_playback_rate = 200.0;
 bool cfg_jumping_window = false;
 bool cfg_relax_lock = false;
 float cfg_relax_timing_spread = 24.0f;
+float cfg_relax_timing_offset = 0.0f;
 bool cfg_relax_check_pos = true;
 bool cfg_relax_alt_streams = true;
 bool cfg_relax_human_alt = true;
 float cfg_relax_alt_singletap_bias = 60.0f;
 float cfg_relax_alt_threshold_ms = 175.0f;
 int cfg_relax_dominant_key = 0;
+bool cfg_relax_hold_sliders = true;
+bool cfg_relax_key_sim_lazer = true;
+float cfg_relax_tap_hold_ms = 40.0f;
+bool cfg_relax_nerve_drift = false;
+char cfg_relax_lazer_left[2] = { 'Z', '\0' };
+char cfg_relax_lazer_right[2] = { 'X', '\0' };
+bool cfg_relax_imperfect_enabled = false;
+float cfg_relax_chance_100 = 4.0f;
+float cfg_relax_chance_50 = 1.0f;
+float cfg_relax_chance_miss = 0.5f;
+int cfg_relax_miss_bias = 0; // 0: Natural Mix, 1: Early Tendency, 2: Late Tendency
 bool cfg_aimbot_lock = false;
 bool cfg_aimbot_idle_wander = true;
 int cfg_aimbot_idle_style = 0;
@@ -31,6 +46,11 @@ float cfg_aimbot_idle_rest_bias = 35.0f;
 float cfg_aimbot_wander_speed = 460.0f;
 float cfg_aimbot_arc_strength = 0.08f;
 float cfg_aimbot_random_offset = 6.0f;
+int cfg_aimbot_device = 0;         // 0: Pen Tablet, 1: Mouse
+int cfg_aimbot_pivot_style = 0;    // 0: Wrist Aim, 1: Arm Aim
+int cfg_aimbot_pen_grip = 1;       // 0: Drag, 1: Hover
+int cfg_aimbot_handedness = 0;     // 0: Right-Handed, 1: Left-Handed
+float cfg_aimbot_overshoot = 45.0f; // 0..100% micro-overshoot intensity
 bool cfg_hidden_remover_enabled = false;
 bool cfg_show_debug_log = false;
 bool cfg_pp_counter_enabled = false;
@@ -44,6 +64,7 @@ bool cfg_pp_show_map_stats = true;
 bool cfg_pp_show_acc_ur = true;
 bool cfg_pp_show_hits = true;
 bool cfg_pp_decimals = true;
+bool cfg_pp_only = false;
 
 char cfg_drpc_state[512] = {0};
 char cfg_drpc_large_text[512] = {0};
@@ -113,12 +134,24 @@ static void ConfigHandler_WriteAll(ImGuiContext *, ImGuiSettingsHandler *handler
     buf->appendf("relax=%d\n", cfg_relax_lock);
     buf->appendf("relax_style=%c\n", (char)cfg_relax_style);
     buf->appendf("relax_timing_spread=%.1f\n", cfg_relax_timing_spread);
+    buf->appendf("relax_timing_offset=%.0f\n", cfg_relax_timing_offset);
     buf->appendf("relax_check_pos=%d\n", (int)cfg_relax_check_pos);
     buf->appendf("relax_alt_streams=%d\n", (int)cfg_relax_alt_streams);
     buf->appendf("relax_human_alt=%d\n", (int)cfg_relax_human_alt);
     buf->appendf("relax_alt_singletap_bias=%.0f\n", cfg_relax_alt_singletap_bias);
     buf->appendf("relax_alt_threshold_ms=%.0f\n", cfg_relax_alt_threshold_ms);
     buf->appendf("relax_dominant_key=%d\n", cfg_relax_dominant_key);
+    buf->appendf("relax_hold_sliders=%d\n", (int)cfg_relax_hold_sliders);
+    buf->appendf("relax_key_sim_lazer=%d\n", (int)cfg_relax_key_sim_lazer);
+    buf->appendf("relax_tap_hold_ms=%.0f\n", cfg_relax_tap_hold_ms);
+    buf->appendf("relax_nerve_drift=%d\n", (int)cfg_relax_nerve_drift);
+    buf->appendf("relax_lazer_left=%c\n", cfg_relax_lazer_left[0] ? cfg_relax_lazer_left[0] : 'Z');
+    buf->appendf("relax_lazer_right=%c\n", cfg_relax_lazer_right[0] ? cfg_relax_lazer_right[0] : 'X');
+    buf->appendf("relax_imperfect=%d\n", (int)cfg_relax_imperfect_enabled);
+    buf->appendf("relax_chance_100=%.1f\n", cfg_relax_chance_100);
+    buf->appendf("relax_chance_50=%.1f\n", cfg_relax_chance_50);
+    buf->appendf("relax_chance_miss=%.1f\n", cfg_relax_chance_miss);
+    buf->appendf("relax_miss_bias=%d\n", cfg_relax_miss_bias);
     buf->appendf("aimbot=%d\n", cfg_aimbot_lock);
     buf->appendf("aimbot_idle_wander=%d\n", (int)cfg_aimbot_idle_wander);
     buf->appendf("aimbot_idle_style=%d\n", cfg_aimbot_idle_style);
@@ -126,7 +159,14 @@ static void ConfigHandler_WriteAll(ImGuiContext *, ImGuiSettingsHandler *handler
     buf->appendf("aimbot_wander_speed=%.0f\n", cfg_aimbot_wander_speed);
     buf->appendf("aimbot_arc_strength=%.2f\n", cfg_aimbot_arc_strength);
     buf->appendf("aimbot_random_offset=%.1f\n", cfg_aimbot_random_offset);
+    buf->appendf("aimbot_device=%d\n", cfg_aimbot_device);
+    buf->appendf("aimbot_pivot=%d\n", cfg_aimbot_pivot_style);
+    buf->appendf("aimbot_pen_grip=%d\n", cfg_aimbot_pen_grip);
+    buf->appendf("aimbot_handedness=%d\n", cfg_aimbot_handedness);
+    buf->appendf("aimbot_overshoot=%.0f\n", cfg_aimbot_overshoot);
     buf->appendf("spins_per_minute=%d\n", cfg_spins_per_minute);
+    buf->appendf("spinner_radius=%.1f\n", cfg_spinner_radius);
+    buf->appendf("spinner_direction=%d\n", cfg_spinner_direction);
     buf->appendf("fraction_modifier=%.2f\n", cfg_fraction_modifier);
     buf->appendf("replay=%d\n", (int)cfg_replay_enabled);
     buf->appendf("replay_aim=%d\n", (int)cfg_replay_aim);
@@ -154,22 +194,26 @@ static void ConfigHandler_WriteAll(ImGuiContext *, ImGuiSettingsHandler *handler
     buf->appendf("pp_show_acc_ur=%d\n", (int)cfg_pp_show_acc_ur);
     buf->appendf("pp_show_hits=%d\n", (int)cfg_pp_show_hits);
     buf->appendf("pp_decimals=%d\n", (int)cfg_pp_decimals);
+    buf->appendf("pp_only=%d\n", (int)cfg_pp_only);
     buf->append("\n");
 }
 
 static void ConfigHandler_ReadLine(ImGuiContext *, ImGuiSettingsHandler *, void *, const char *line)
 {
     int ar_lock_i, cs_lock_i, od_lock_i, mod_menu_visible_i, font_size_i,
-        relax_lock_i, relax_check_pos_i, relax_alt_streams_i, relax_human_alt_i, relax_dominant_key_i, aimbot_lock_i, aimbot_idle_wander_i, aimbot_idle_style_i, spins_per_minute_i, drpc_enabled_i,
+        relax_lock_i, relax_check_pos_i, relax_alt_streams_i, relax_human_alt_i, relax_dominant_key_i,
+        relax_hold_sliders_i, relax_key_sim_lazer_i, relax_nerve_drift_i, relax_imperfect_i, relax_miss_bias_i,
+        aimbot_lock_i, aimbot_idle_wander_i, aimbot_idle_style_i, aimbot_device_i, aimbot_pivot_style_i, aimbot_pen_grip_i, aimbot_handedness_i, spins_per_minute_i, spinner_direction_i, drpc_enabled_i,
         hidden_remover_enabled_i, flashlight_enabled_i, timewarp_enabled_i,
         jump_window_i, replay_i, replay_aim_i, replay_keys_i, score_multiplier_i,
-        show_debug_i, pp_counter_i, pp_details_i, pp_hud_theme_i, pp_show_map_stats_i, pp_show_acc_ur_i, pp_show_hits_i, pp_decimals_i;
-    float ar_value_f, cs_value_f, od_value_f, fraction_modifier_f,
-          aimbot_idle_rest_bias_f, aimbot_wander_speed_f, aimbot_arc_strength_f, aimbot_random_offset_f, relax_timing_spread_f,
-          relax_alt_singletap_bias_f, relax_alt_threshold_ms_f, score_multiplier_value_f,
+        show_debug_i, pp_counter_i, pp_details_i, pp_hud_theme_i, pp_show_map_stats_i, pp_show_acc_ur_i, pp_show_hits_i, pp_decimals_i, pp_only_i;
+    float ar_value_f, cs_value_f, od_value_f, fraction_modifier_f, spinner_radius_f,
+          aimbot_idle_rest_bias_f, aimbot_wander_speed_f, aimbot_arc_strength_f, aimbot_random_offset_f, aimbot_overshoot_f, relax_timing_spread_f,
+          relax_timing_offset_f, relax_alt_singletap_bias_f, relax_alt_threshold_ms_f, relax_tap_hold_ms_f,
+          relax_chance_100_f, relax_chance_50_f, relax_chance_miss_f, score_multiplier_value_f,
           pp_hud_x_f, pp_hud_y_f, pp_hud_scale_f, pp_hud_opacity_f;
     double timewarp_playback_rate_d;
-    char relax_style_c;
+    char relax_style_c, relax_lazer_left_c, relax_lazer_right_c;
     if (sscanf(line, "ar_lock=%d", &ar_lock_i) == 1)                          ar_setting.enabled = ar_lock_i;
     else if (sscanf(line, "ar_value=%f", &ar_value_f) == 1)                   ar_setting.value = ar_value_f;
     else if (sscanf(line, "cs_lock=%d", &cs_lock_i) == 1)                     cs_setting.enabled = cs_lock_i;
@@ -181,12 +225,24 @@ static void ConfigHandler_ReadLine(ImGuiContext *, ImGuiSettingsHandler *, void 
     else if (sscanf(line, "relax=%d", &relax_lock_i) == 1)                    cfg_relax_lock = relax_lock_i;
     else if (sscanf(line, "relax_style=%c", &relax_style_c) == 1)             cfg_relax_style = (int)relax_style_c;
     else if (sscanf(line, "relax_timing_spread=%f", &relax_timing_spread_f) == 1) cfg_relax_timing_spread = relax_timing_spread_f;
+    else if (sscanf(line, "relax_timing_offset=%f", &relax_timing_offset_f) == 1) cfg_relax_timing_offset = ImClamp(relax_timing_offset_f, -20.0f, 20.0f);
     else if (sscanf(line, "relax_check_pos=%d", &relax_check_pos_i) == 1)     cfg_relax_check_pos = relax_check_pos_i;
     else if (sscanf(line, "relax_alt_streams=%d", &relax_alt_streams_i) == 1) cfg_relax_alt_streams = relax_alt_streams_i;
     else if (sscanf(line, "relax_human_alt=%d", &relax_human_alt_i) == 1)     cfg_relax_human_alt = relax_human_alt_i;
     else if (sscanf(line, "relax_alt_singletap_bias=%f", &relax_alt_singletap_bias_f) == 1) cfg_relax_alt_singletap_bias = ImClamp(relax_alt_singletap_bias_f, 0.0f, 100.0f);
     else if (sscanf(line, "relax_alt_threshold_ms=%f", &relax_alt_threshold_ms_f) == 1)     cfg_relax_alt_threshold_ms = ImClamp(relax_alt_threshold_ms_f, 110.0f, 260.0f);
     else if (sscanf(line, "relax_dominant_key=%d", &relax_dominant_key_i) == 1) cfg_relax_dominant_key = ImClamp(relax_dominant_key_i, 0, 1);
+    else if (sscanf(line, "relax_hold_sliders=%d", &relax_hold_sliders_i) == 1) cfg_relax_hold_sliders = relax_hold_sliders_i;
+    else if (sscanf(line, "relax_key_sim_lazer=%d", &relax_key_sim_lazer_i) == 1) cfg_relax_key_sim_lazer = relax_key_sim_lazer_i;
+    else if (sscanf(line, "relax_tap_hold_ms=%f", &relax_tap_hold_ms_f) == 1) cfg_relax_tap_hold_ms = ImClamp(relax_tap_hold_ms_f, 18.0f, 85.0f);
+    else if (sscanf(line, "relax_nerve_drift=%d", &relax_nerve_drift_i) == 1) cfg_relax_nerve_drift = relax_nerve_drift_i;
+    else if (sscanf(line, "relax_lazer_left=%c", &relax_lazer_left_c) == 1) cfg_relax_lazer_left[0] = (relax_lazer_left_c >= 'A' && relax_lazer_left_c <= 'Z') ? relax_lazer_left_c : 'Z';
+    else if (sscanf(line, "relax_lazer_right=%c", &relax_lazer_right_c) == 1) cfg_relax_lazer_right[0] = (relax_lazer_right_c >= 'A' && relax_lazer_right_c <= 'Z') ? relax_lazer_right_c : 'X';
+    else if (sscanf(line, "relax_imperfect=%d", &relax_imperfect_i) == 1) cfg_relax_imperfect_enabled = relax_imperfect_i;
+    else if (sscanf(line, "relax_chance_100=%f", &relax_chance_100_f) == 1) cfg_relax_chance_100 = ImClamp(relax_chance_100_f, 0.0f, 50.0f);
+    else if (sscanf(line, "relax_chance_50=%f", &relax_chance_50_f) == 1) cfg_relax_chance_50 = ImClamp(relax_chance_50_f, 0.0f, 25.0f);
+    else if (sscanf(line, "relax_chance_miss=%f", &relax_chance_miss_f) == 1) cfg_relax_chance_miss = ImClamp(relax_chance_miss_f, 0.0f, 20.0f);
+    else if (sscanf(line, "relax_miss_bias=%d", &relax_miss_bias_i) == 1) cfg_relax_miss_bias = ImClamp(relax_miss_bias_i, 0, 2);
     else if (sscanf(line, "aimbot=%d", &aimbot_lock_i) == 1)                  cfg_aimbot_lock = aimbot_lock_i;
     else if (sscanf(line, "aimbot_idle_wander=%d", &aimbot_idle_wander_i) == 1) cfg_aimbot_idle_wander = aimbot_idle_wander_i;
     else if (sscanf(line, "aimbot_idle_style=%d", &aimbot_idle_style_i) == 1) cfg_aimbot_idle_style = ImClamp(aimbot_idle_style_i, 0, 2);
@@ -194,7 +250,14 @@ static void ConfigHandler_ReadLine(ImGuiContext *, ImGuiSettingsHandler *, void 
     else if (sscanf(line, "aimbot_wander_speed=%f", &aimbot_wander_speed_f) == 1) cfg_aimbot_wander_speed = aimbot_wander_speed_f;
     else if (sscanf(line, "aimbot_arc_strength=%f", &aimbot_arc_strength_f) == 1) cfg_aimbot_arc_strength = aimbot_arc_strength_f;
     else if (sscanf(line, "aimbot_random_offset=%f", &aimbot_random_offset_f) == 1) cfg_aimbot_random_offset = aimbot_random_offset_f;
+    else if (sscanf(line, "aimbot_device=%d", &aimbot_device_i) == 1) cfg_aimbot_device = ImClamp(aimbot_device_i, 0, 1);
+    else if (sscanf(line, "aimbot_pivot=%d", &aimbot_pivot_style_i) == 1) cfg_aimbot_pivot_style = ImClamp(aimbot_pivot_style_i, 0, 1);
+    else if (sscanf(line, "aimbot_pen_grip=%d", &aimbot_pen_grip_i) == 1) cfg_aimbot_pen_grip = ImClamp(aimbot_pen_grip_i, 0, 1);
+    else if (sscanf(line, "aimbot_handedness=%d", &aimbot_handedness_i) == 1) cfg_aimbot_handedness = ImClamp(aimbot_handedness_i, 0, 1);
+    else if (sscanf(line, "aimbot_overshoot=%f", &aimbot_overshoot_f) == 1) cfg_aimbot_overshoot = ImClamp(aimbot_overshoot_f, 0.0f, 100.0f);
     else if (sscanf(line, "spins_per_minute=%d", &spins_per_minute_i) == 1)   cfg_spins_per_minute = spins_per_minute_i;
+    else if (sscanf(line, "spinner_radius=%f", &spinner_radius_f) == 1)       cfg_spinner_radius = ImClamp(spinner_radius_f, 14.0f, 65.0f);
+    else if (sscanf(line, "spinner_direction=%d", &spinner_direction_i) == 1) cfg_spinner_direction = ImClamp(spinner_direction_i, 0, 1);
     else if (sscanf(line, "fraction_modifier=%f", &fraction_modifier_f) == 1) cfg_fraction_modifier = fraction_modifier_f;
     else if (sscanf(line, "replay=%d", &replay_i) == 1)                       cfg_replay_enabled = replay_i;
     else if (sscanf(line, "replay_aim=%d", &replay_aim_i) == 1)               cfg_replay_aim = replay_aim_i;
@@ -222,6 +285,7 @@ static void ConfigHandler_ReadLine(ImGuiContext *, ImGuiSettingsHandler *, void 
     else if (sscanf(line, "pp_show_acc_ur=%d", &pp_show_acc_ur_i) == 1)       cfg_pp_show_acc_ur = pp_show_acc_ur_i;
     else if (sscanf(line, "pp_show_hits=%d", &pp_show_hits_i) == 1)           cfg_pp_show_hits = pp_show_hits_i;
     else if (sscanf(line, "pp_decimals=%d", &pp_decimals_i) == 1)             cfg_pp_decimals = pp_decimals_i;
+    else if (sscanf(line, "pp_only=%d", &pp_only_i) == 1)                     cfg_pp_only = pp_only_i;
 
 #if defined(FR_DEBUG) && !defined(FR_LOG_TO_CONSOLE)
     cfg_show_debug_log = true;
@@ -241,12 +305,34 @@ void set_imgui_ini_handler()
     ImGui::AddSettingsHandler(&ini_handler);
 }
 
+void draw_help_marker(const char *desc)
+{
+    ImGui::SameLine();
+    ImGui::TextColored(ImVec4(1.00f, 0.58f, 0.78f, 0.88f), "(?)");
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+    {
+        ImGui::BeginTooltip();
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 24.0f);
+        ImGui::TextUnformatted(desc);
+        ImGui::PopTextWrapPos();
+        ImGui::EndTooltip();
+    }
+}
+
+void draw_tab_subtitle(const char *desc)
+{
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.74f, 0.76f, 0.82f, 0.90f));
+    ImGui::TextWrapped("%s", desc);
+    ImGui::PopStyleColor();
+    ImGui::Dummy(ImVec2(0.0f, 4.0f));
+}
+
 static bool idle_slider_float(const char *label, float *v, float v_min, float v_max, const char *format)
 {
-    ImGui::PushItemWidth(ImGui::GetFontSize() * 11.5f);
+    ImGui::PushItemWidth(ImGui::GetFontSize() * 13.5f);
     bool value_changed = ImGui::SliderFloat(label, v, v_min, v_max, format);
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Ctrl + Klik untuk ketik angka, atau pakai - / +");
+        ImGui::SetTooltip("Ctrl + Klik untuk ketik angka, atau pakai tombol - / +");
     ImGui::PopItemWidth();
 
     const float step = (v_max - v_min <= 15.0f) ? 0.1f : 1.0f;
@@ -273,12 +359,13 @@ void draw_aimbot_idle_settings_ui()
 {
     if (ImGui::Checkbox("Idle Wander", &cfg_aimbot_idle_wander))
         ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+    draw_help_marker("Gerakan kursor santai saat intro/break panjang agar kursor tidak diam kaku seperti bot.\nTidak pernah mengintip posisi circle sebelum muncul.");
     if (!cfg_aimbot_idle_wander)
         return;
 
     ImGui::Dummy(ImVec2(0.0f, 0.5f));
     const char *idle_styles[] = { "Adaptive (Auto)", "Always Move", "Tired / Rest" };
-    ImGui::PushItemWidth(ImGui::GetFontSize() * 11.5f);
+    ImGui::PushItemWidth(ImGui::GetFontSize() * 13.5f);
     if (ImGui::BeginCombo("Idle Style", idle_styles[ImClamp(cfg_aimbot_idle_style, 0, 2)]))
     {
         for (int i = 0; i < 3; i++)
@@ -295,13 +382,13 @@ void draw_aimbot_idle_settings_ui()
         ImGui::EndCombo();
     }
     ImGui::PopItemWidth();
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Adaptive: gabung alur halus, istirahat capek & pre-aim\nAlways Move: terus mengalir tanpa berhenti\nTired / Rest: sering melandai & diam istirahat");
+    draw_help_marker("Gaya gerak saat break:\n- Adaptive (Auto): gabung aliran halus, istirahat lelah & siap ke tengah (Rekomendasi)\n- Always Move: terus berputar halus tanpa berhenti\n- Tired / Rest: lebih sering melandai & diam istirahat");
 
     ImGui::Dummy(ImVec2(0.0f, 0.5f));
     idle_slider_float("##aimbot_wander_speed", &cfg_aimbot_wander_speed, 150.0f, 950.0f, "Wander Speed: %.0f");
     if (ImGui::IsItemDeactivatedAfterEdit())
         ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+    draw_help_marker("Kecepatan gerak kursor saat break/intro (unit/detik).\nRekomendasi natural: 380 - 650.");
 
     if (cfg_aimbot_idle_style != 1)
     {
@@ -309,5 +396,340 @@ void draw_aimbot_idle_settings_ui()
         idle_slider_float("##aimbot_idle_rest", &cfg_aimbot_idle_rest_bias, 0.0f, 100.0f, "Rest Chance: %.0f%%");
         if (ImGui::IsItemDeactivatedAfterEdit())
             ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+        draw_help_marker("Peluang kursor beristirahat diam sejenak saat break (khusus Adaptive / Tired).\nRekomendasi: 30% - 50%.");
+    }
+}
+
+void draw_aimbot_tablet_settings_ui()
+{
+    const char *devices[] = { "Pen Tablet", "Mouse" };
+    ImGui::PushItemWidth(ImGui::GetFontSize() * 13.5f);
+    if (ImGui::BeginCombo("Input Device", devices[ImClamp(cfg_aimbot_device, 0, 1)]))
+    {
+        for (int i = 0; i < 2; i++)
+        {
+            const bool is_selected = (cfg_aimbot_device == i);
+            if (ImGui::Selectable(devices[i], is_selected))
+            {
+                cfg_aimbot_device = i;
+                ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+            }
+            if (is_selected)
+                ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::PopItemWidth();
+    draw_help_marker("Karakter perangkat input:\n- Pen Tablet: alur mulus, slider flow licin, efek snap-bounce ujung pena, tremor halus.\n- Mouse: gerakan lebih kaku/tersegmentasi, koreksi mikro di akhir jump, serta koreksi angkat mouse (drift reset) saat break.");
+
+    ImGui::Dummy(ImVec2(0.0f, 0.5f));
+    const char *pivots[] = { "Wrist Aim (Pergelangan)", "Arm Aim (Lengan)" };
+    ImGui::PushItemWidth(ImGui::GetFontSize() * 13.5f);
+    if (ImGui::BeginCombo("Aim Pivot", pivots[ImClamp(cfg_aimbot_pivot_style, 0, 1)]))
+    {
+        for (int i = 0; i < 2; i++)
+        {
+            const bool is_selected = (cfg_aimbot_pivot_style == i);
+            if (ImGui::Selectable(pivots[i], is_selected))
+            {
+                cfg_aimbot_pivot_style = i;
+                ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+            }
+            if (is_selected)
+                ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::PopItemWidth();
+    draw_help_marker("Poros sendi tumpuan gerakan:\n- Wrist Aim: bertumpu pada pergelangan, jalur melengkung seperti busur panah.\n- Arm Aim: bertumpu pada lengan bawah, jalur lebih luas dan lebih lurus alami.");
+
+    if (cfg_aimbot_device == 0)
+    {
+        ImGui::Dummy(ImVec2(0.0f, 0.5f));
+        const char *grip_styles[] = { "Drag (Steady)", "Hover (Lively)" };
+        ImGui::PushItemWidth(ImGui::GetFontSize() * 13.5f);
+        if (ImGui::BeginCombo("Pen Grip", grip_styles[ImClamp(cfg_aimbot_pen_grip, 0, 1)]))
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                const bool is_selected = (cfg_aimbot_pen_grip == i);
+                if (ImGui::Selectable(grip_styles[i], is_selected))
+                {
+                    cfg_aimbot_pen_grip = i;
+                    ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+                }
+                if (is_selected)
+                    ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::PopItemWidth();
+        draw_help_marker("Gaya pegang pen tablet:\n- Drag (Steady): ujung pen menempel tablet, berat & stabil, pengereman tajam saat berhenti.\n- Hover (Lively): pen melayang tanpa gesekan, lebih lincah dengan jitter gugup halus saat diam/akhir lagu.");
+    }
+
+    ImGui::Dummy(ImVec2(0.0f, 0.5f));
+    const char *hands[] = { "Right-Handed", "Left-Handed" };
+    ImGui::PushItemWidth(ImGui::GetFontSize() * 13.5f);
+    if (ImGui::BeginCombo("Wrist Hand", hands[ImClamp(cfg_aimbot_handedness, 0, 1)]))
+    {
+        for (int i = 0; i < 2; i++)
+        {
+            const bool is_selected = (cfg_aimbot_handedness == i);
+            if (ImGui::Selectable(hands[i], is_selected))
+            {
+                cfg_aimbot_handedness = i;
+                ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+            }
+            if (is_selected)
+                ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::PopItemWidth();
+    draw_help_marker("Tangan dominan untuk poros lengkungan pergelangan/lengan:\n- Right-Handed: poros kanan-bawah\n- Left-Handed: poros kiri-bawah");
+
+    ImGui::Dummy(ImVec2(0.0f, 0.5f));
+    idle_slider_float("##aimbot_overshoot", &cfg_aimbot_overshoot, 0.0f, 100.0f, "Overshoot: %.0f%%");
+    if (ImGui::IsItemDeactivatedAfterEdit())
+        ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+    draw_help_marker("Intensitas bablas (overshoot), pantulan pegas ke target berikutnya, & koreksi mikro saat jump cepat.\nSelalu aman di dalam radius circle. Rekomendasi: 35% - 65%.");
+}
+
+void draw_aimbot_spinner_settings_ui()
+{
+    ImGui::PushItemWidth(ImGui::GetFontSize() * 13.5f);
+    ImGui::SliderInt("##spins_per_minute", &cfg_spins_per_minute, 0, 600, "Spins Per Minute: %d");
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Ctrl + Klik untuk ketik angka, atau pakai tombol - / +");
+    ImGui::PopItemWidth();
+    if (ImGui::IsItemDeactivatedAfterEdit())
+        ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+    ImGui::SameLine();
+    if (ImGui::Button("-##spm_minus"))
+    {
+        cfg_spins_per_minute = (cfg_spins_per_minute >= 10) ? (cfg_spins_per_minute - 10) : 0;
+        ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("+##spm_plus"))
+    {
+        cfg_spins_per_minute = (cfg_spins_per_minute <= 590) ? (cfg_spins_per_minute + 10) : 600;
+        ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+    }
+    draw_help_marker("Kecepatan putaran otomatis pada Spinner (RPM).\nSet ke 0 untuk matikan auto-spin. Rekomendasi natural: 250 - 340.");
+
+    if (cfg_spins_per_minute > 0)
+    {
+        ImGui::Dummy(ImVec2(0.0f, 0.5f));
+        idle_slider_float("##spinner_radius", &cfg_spinner_radius, 14.0f, 65.0f, "Spin Radius: %.0f");
+        if (ImGui::IsItemDeactivatedAfterEdit())
+            ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+        draw_help_marker("Radius putaran spinner (unit playfield):\n- 16 - 26: rapat di dalam ring tengah ala pen tablet pro / mrekk (Rekomendasi)\n- 40 - 60: putaran lebar ala mouse");
+
+        ImGui::Dummy(ImVec2(0.0f, 0.5f));
+        const char *spin_dirs[] = { "CCW (Pen Tablet)", "CW (Clockwise)" };
+        ImGui::PushItemWidth(ImGui::GetFontSize() * 13.5f);
+        if (ImGui::BeginCombo("Spin Direction", spin_dirs[ImClamp(cfg_spinner_direction, 0, 1)]))
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                const bool is_selected = (cfg_spinner_direction == i);
+                if (ImGui::Selectable(spin_dirs[i], is_selected))
+                {
+                    cfg_spinner_direction = i;
+                    ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+                }
+                if (is_selected)
+                    ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::PopItemWidth();
+        draw_help_marker("Arah putaran spinner:\n- CCW: berlawanan jarum jam (umum dipakai pro player pen tablet tangan kanan)\n- CW: searah jarum jam");
+    }
+}
+
+void draw_relax_shared_settings_ui(bool is_lazer, char *left_k, char *right_k)
+{
+    const bool show_keys = !is_lazer || cfg_relax_key_sim_lazer;
+    if (show_keys && left_k && right_k)
+    {
+        ImGui::Dummy(ImVec2(0.0f, 3.0f));
+        ImGui::PushItemWidth(ImGui::CalcTextSize("X").x * 1.85f);
+        if (ImGui::InputText("Left Click", left_k, 2, ImGuiInputTextFlags_CharsUppercase | ImGuiInputTextFlags_AutoSelectAll) && is_lazer)
+            ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+        ImGui::SameLine();
+        if (ImGui::InputText("Right Click", right_k, 2, ImGuiInputTextFlags_CharsUppercase | ImGuiInputTextFlags_AutoSelectAll) && is_lazer)
+            ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+        ImGui::PopItemWidth();
+        draw_help_marker("Huruf tombol keyboard K1 (Left Click) dan K2 (Right Click) yang dipakai di pengaturan osu! (mis. Z dan X).");
+
+        ImGui::Dummy(ImVec2(0.0f, 3.0f));
+        const char *dominant_items[] = { "Left Click", "Right Click" };
+        ImGui::PushItemWidth(ImGui::GetFontSize() * 10.0f);
+        if (ImGui::BeginCombo("Dominant Key", dominant_items[ImClamp(cfg_relax_dominant_key, 0, 1)]))
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                const bool is_selected = (cfg_relax_dominant_key == i);
+                if (ImGui::Selectable(dominant_items[i], is_selected))
+                {
+                    cfg_relax_dominant_key = i;
+                    ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+                }
+                if (is_selected)
+                    ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::PopItemWidth();
+        draw_help_marker("Jari/tombol utama yang dipakai saat SingleTap, setelah break panjang, atau saat memulai frasa ritme baru.");
+
+        ImGui::Dummy(ImVec2(.0f, 4.f));
+        if (ImGui::RadioButton("SingleTap", &cfg_relax_style, 's'))
+        {
+            FR_INFO("SingleTap Mode");
+            ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+        }
+        ImGui::SameLine();
+        if (ImGui::RadioButton("Alternate", &cfg_relax_style, 'a'))
+        {
+            FR_INFO("Alternate Mode");
+            ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+        }
+        draw_help_marker("Gaya klik:\n- SingleTap: dominan 1 jari untuk jump & otomatis alternate di stream.\n- Alternate: bergantian K1/K2 (bisa dicampur SingleTap agar lebih manusiawi).");
+    }
+
+    ImGui::Dummy(ImVec2(.0f, 4.f));
+    idle_slider_float("##relax_timing_spread", &cfg_relax_timing_spread, 0.0f, 60.0f, "Timing Spread: %.0f ms");
+    if (ImGui::IsItemDeactivatedAfterEdit())
+        ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+    {
+        char spread_tip[220];
+        const float half_ms = cfg_relax_timing_spread * 0.5f;
+        const int est_ur = (int)((cfg_relax_timing_spread / 4.899f) * 10.0f + 0.5f);
+        stbsp_snprintf(spread_tip, sizeof(spread_tip),
+            "Variasi acak timing klik: +-%.1f ms (estimasi ~UR %d).\n0 ms = super akurat | 20 - 35 ms = natural manusia.",
+            half_ms, est_ur);
+        draw_help_marker(spread_tip);
+    }
+
+    idle_slider_float("##relax_timing_offset", &cfg_relax_timing_offset, -20.0f, 20.0f, "Timing Offset: %+.0f ms");
+    if (cfg_relax_timing_offset > -0.5f && cfg_relax_timing_offset < 0.5f)
+        cfg_relax_timing_offset = 0.0f;
+    if (ImGui::IsItemDeactivatedAfterEdit())
+        ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+    draw_help_marker("Geser pusat timing klik:\n(-) lebih cepat / early | 0 ms = tengah | (+) lebih santai / late.\nGunakan bila Hit Error Bar cenderung terlalu kiri atau kanan.");
+
+    if (show_keys)
+    {
+        idle_slider_float("##relax_tap_hold", &cfg_relax_tap_hold_ms, 18.0f, 85.0f, "Key Hold: %.0f ms");
+        if (ImGui::IsItemDeactivatedAfterEdit())
+            ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+        draw_help_marker("Rata-rata durasi tombol ditahan sebelum dilepas (keyup), dengan variasi natural agar pola tap tampak organik.\nOtomatis dipendekkan aman pada stream cepat. Rekomendasi: 35 - 50 ms.");
+    }
+
+    if (ImGui::Checkbox("Nerve Timing Drift", &cfg_relax_nerve_drift))
+        ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+    draw_help_marker("Sedikit menambah variasi timing spread (+0% hingga +25%) saat bermain lama/akhir lagu seperti faktor gugup tangan manusia.");
+
+    if (!show_keys)
+        return;
+
+    const auto draw_alt_threshold_slider = [](const char *id, const char *fmt, const char *desc)
+    {
+        idle_slider_float(id, &cfg_relax_alt_threshold_ms, 110.0f, 260.0f, fmt);
+        if (ImGui::IsItemDeactivatedAfterEdit())
+            ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+        char thr_tip[180];
+        const int bpm_1_4 = (int)(15000.0f / cfg_relax_alt_threshold_ms + 0.5f);
+        const int bpm_1_2 = (int)(30000.0f / cfg_relax_alt_threshold_ms + 0.5f);
+        stbsp_snprintf(thr_tip, sizeof(thr_tip), "%s <= %.0f ms\n(~%d BPM 1/4 stream | ~%d BPM 1/2 jump).\nRekomendasi: 165 - 185 ms.",
+            desc, cfg_relax_alt_threshold_ms, bpm_1_4, bpm_1_2);
+        draw_help_marker(thr_tip);
+    };
+
+    ImGui::Dummy(ImVec2(.0f, 4.f));
+    if (cfg_relax_style == 'a')
+    {
+        if (ImGui::Checkbox("Humanize Alternate (Mix SingleTap)", &cfg_relax_human_alt))
+            ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+        draw_help_marker("Mencampur klik SingleTap di bagian santai/setelah jeda agar pola Key Overlay tidak bergantian kaku 100%.");
+
+        if (cfg_relax_human_alt)
+        {
+            idle_slider_float("##relax_alt_mix", &cfg_relax_alt_singletap_bias, 0.0f, 100.0f, "SingleTap Mix: %.0f%%");
+            if (ImGui::IsItemDeactivatedAfterEdit())
+                ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+            draw_help_marker("Persentase kecenderungan memakai jari dominan di pola santai.\nRekomendasi: 45% - 65%.");
+
+            draw_alt_threshold_slider("##relax_alt_threshold", "Always Alt Under: %.0f ms", "Wajib bergantian jari jika jarak antar-note");
+        }
+    }
+    else
+    {
+        if (ImGui::Checkbox("Auto-Alt Streams", &cfg_relax_alt_streams))
+            ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+        draw_help_marker("Otomatis pindah ke alternate saat bertemu stream/burst cepat agar tidak fingerlock.");
+
+        if (cfg_relax_alt_streams)
+            draw_alt_threshold_slider("##relax_stream_gap", "Stream Gap: %.0f ms", "Otomatis alternate saat jarak antar-note");
+    }
+
+    ImGui::Dummy(ImVec2(.0f, 6.f));
+    if (ImGui::Checkbox("Humanize Accuracy (100 / 50 / Miss)", &cfg_relax_imperfect_enabled))
+        ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+    draw_help_marker("Menambahkan peluang alami mendapat skor 100 (Ok), 50 (Meh), dan Miss pada Circle agar akurasi terlihat manusiawi.\nSlider dan Spinner tetap aman dari miss sengaja.");
+
+    if (cfg_relax_imperfect_enabled)
+    {
+        ImGui::Indent(12.0f);
+        idle_slider_float("##relax_chance_100", &cfg_relax_chance_100, 0.0f, 50.0f, "100 (Ok) Chance: %.1f%%");
+        if (ImGui::IsItemDeactivatedAfterEdit())
+            ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+        draw_help_marker("Persentase peluang Circle diklik sedikit meleset ke jendela skor 100 (berdasarkan OD beatmap).");
+
+        idle_slider_float("##relax_chance_50", &cfg_relax_chance_50, 0.0f, 25.0f, "50 (Meh) Chance: %.1f%%");
+        if (ImGui::IsItemDeactivatedAfterEdit())
+            ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+        draw_help_marker("Persentase peluang Circle diklik jauh ke jendela skor 50.");
+
+        idle_slider_float("##relax_chance_miss", &cfg_relax_chance_miss, 0.0f, 20.0f, "Miss Chance: %.1f%%");
+        if (ImGui::IsItemDeactivatedAfterEdit())
+            ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+        draw_help_marker("Persentase peluang melewatkan klik pada Circle sehingga tercatat Miss alami (ada cooldown anti-Notelock di stream).");
+
+        const char *bias_items[] = { "Natural Mix (Early & Late)", "Early Tendency (Kiri Bar)", "Late Tendency (Kanan Bar)" };
+        ImGui::SetNextItemWidth(195.0f);
+        if (ImGui::BeginCombo("Error Direction", bias_items[ImClamp(cfg_relax_miss_bias, 0, 2)]))
+        {
+            for (int i = 0; i < 3; ++i)
+            {
+                const bool is_sel = (cfg_relax_miss_bias == i);
+                if (ImGui::Selectable(bias_items[i], is_sel))
+                {
+                    cfg_relax_miss_bias = i;
+                    ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+                }
+                if (is_sel)
+                    ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        draw_help_marker("Arah ketukan 100 / 50 pada Hit Error Bar:\n- Natural Mix: campuran alami agak cepat & agak telat.\n- Early: dominan kiri | Late: dominan kanan.");
+
+        float p100 = ImClamp(cfg_relax_chance_100, 0.0f, 50.0f);
+        float p50 = ImClamp(cfg_relax_chance_50, 0.0f, 25.0f);
+        float pmiss = ImClamp(cfg_relax_chance_miss, 0.0f, 20.0f);
+        const float sum_p = p100 + p50 + pmiss;
+        if (sum_p > 100.0f)
+        {
+            const float sc = 100.0f / sum_p;
+            p100 *= sc; p50 *= sc; pmiss *= sc;
+        }
+        const float p300 = ImMax(0.0f, 100.0f - p100 - p50 - pmiss);
+        const float est_acc = p300 + (p100 / 3.0f) + (p50 / 6.0f);
+        ImGui::TextColored(ImVec4(0.85f, 0.85f, 0.90f, 0.88f), "Est. Acc: ~%.1f%% (300: %.1f%%)", est_acc, p300);
+        ImGui::Unindent(12.0f);
     }
 }

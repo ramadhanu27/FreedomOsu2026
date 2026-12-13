@@ -17,6 +17,7 @@
 
 #include "lazer/scan.h"
 #include "lazer/features/aimbot.h"
+#include "lazer/features/relax.h"
 
 typedef HRESULT(__stdcall* Present)(IDXGISwapChain*, UINT, UINT);
 typedef HRESULT(__stdcall* ResizeBuffers)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
@@ -56,6 +57,7 @@ static DWORD WINAPI unload_dll_impl()
 
 void unload_dll()
 {
+    relax_lazer_release_key();
     MH_DisableHook(MH_ALL_HOOKS);
     CloseHandle(CreateThread(0, 0, (LPTHREAD_START_ROUTINE)unload_dll_impl, 0, 0, 0));
 }
@@ -66,6 +68,7 @@ static inline void imgui_new_frame()
     ImGui::NewFrame();
 
     update_aimbot_lazer();
+    update_relax_lazer();
 
     if (ImGui::IsKeyPressed(ImGuiKey_F11, false) || ImGui::IsKeyPressed(ImGuiKey_F7, false))
     {
@@ -189,15 +192,20 @@ HRESULT __stdcall hkPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         DXGI_SWAP_CHAIN_DESC sd;
         pSwapChain->GetDesc(&sd);
         g_hwnd = sd.OutputWindow;
-        ID3D11Texture2D* pBackBuffer;
-        pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (LPVOID*)&pBackBuffer);
+        ID3D11Texture2D* pBackBuffer = nullptr;
+        if (FAILED(pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (LPVOID*)&pBackBuffer)) || !pBackBuffer)
+            return oPresent(pSwapChain, SyncInterval, Flags);
         pDevice->CreateRenderTargetView(pBackBuffer, NULL, &pRenderTargetView);
         pBackBuffer->Release();
+        if (!pRenderTargetView)
+            return oPresent(pSwapChain, SyncInterval, Flags);
         g_process = GetCurrentProcess();
         init_ui(pDevice, pContext);
         CloseHandle(CreateThread(0, 0, (LPTHREAD_START_ROUTINE)init_hooks, 0, 0, 0));
         init = true;
     }
+    if (!pRenderTargetView)
+        return oPresent(pSwapChain, SyncInterval, Flags);
     ImGui_ImplDX11_NewFrame();
     imgui_new_frame();
     pContext->OMSetRenderTargets(1, &pRenderTargetView, NULL);
@@ -222,10 +230,13 @@ HRESULT __stdcall hkResizeBuffers(IDXGISwapChain* pSwapChain, UINT BufferCount, 
     if (SUCCEEDED(hr))
     {
         ID3D11Texture2D* pBuffer = nullptr;
-        pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&pBuffer);
-        pDevice->CreateRenderTargetView(pBuffer, NULL, &pRenderTargetView);
-        pBuffer->Release();
-        pContext->OMSetRenderTargets(1, &pRenderTargetView, NULL);
+        if (SUCCEEDED(pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&pBuffer)) && pBuffer)
+        {
+            pDevice->CreateRenderTargetView(pBuffer, NULL, &pRenderTargetView);
+            pBuffer->Release();
+        }
+        if (pRenderTargetView)
+            pContext->OMSetRenderTargets(1, &pRenderTargetView, NULL);
         D3D11_VIEWPORT vp{};
         vp.Width = static_cast<FLOAT>(Width);
         vp.Height = static_cast<FLOAT>(Height);

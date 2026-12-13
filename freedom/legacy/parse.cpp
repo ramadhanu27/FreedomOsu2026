@@ -38,6 +38,8 @@ void BeatmapData::clear()
 {
     hit_object_idx = 0;
     ready = false;
+    approach_rate = 9.0f;
+    overall_difficulty = 5.0f;
     hit_objects.clear();
 }
 
@@ -132,6 +134,36 @@ bool parse_beatmap(uintptr_t osu_manager_ptr, BeatmapData &beatmap_data)
 
     FR_INFO("Hit Object Radius: %f", beatmap_data.hit_object_radius);
     FR_INFO("Scaled Hit Object Radius: %f", beatmap_data.scaled_hit_object_radius);
+
+    float raw_ar = 9.0f;
+    float raw_od = 5.0f;
+    uintptr_t beatmap_ptr = *(uintptr_t *)(osu_manager + OSU_MANAGER_BEATMAP_OFFSET);
+    if (beatmap_ptr)
+    {
+        float sus_ar = *(float *)(beatmap_ptr + OSU_BEATMAP_AR_OFFSET);
+        if (sus_ar >= 0.0f && sus_ar <= 11.0f)
+            raw_ar = sus_ar;
+        float sus_od = *(float *)(beatmap_ptr + OSU_BEATMAP_OD_OFFSET);
+        if (sus_od >= 0.0f && sus_od <= 11.0f)
+            raw_od = sus_od;
+    }
+    if (beatmap_data.mods & Mods::HardRock)
+    {
+        raw_ar = raw_ar * 1.4f > 10.0f ? 10.0f : raw_ar * 1.4f;
+        raw_od = raw_od * 1.4f > 10.0f ? 10.0f : raw_od * 1.4f;
+    }
+    else if (beatmap_data.mods & Mods::Easy)
+    {
+        raw_ar *= 0.5f;
+        raw_od *= 0.5f;
+    }
+    if (raw_ar < 0.0f) raw_ar = 0.0f;
+    if (raw_ar > 10.0f) raw_ar = 10.0f;
+    if (raw_od < 0.0f) raw_od = 0.0f;
+    if (raw_od > 10.0f) raw_od = 10.0f;
+    beatmap_data.approach_rate = raw_ar;
+    beatmap_data.overall_difficulty = raw_od;
+    FR_INFO("Beatmap AR: %.1f | OD: %.1f", beatmap_data.approach_rate, beatmap_data.overall_difficulty);
 
     beatmap_data.ready = true;
     return true;

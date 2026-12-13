@@ -3,6 +3,8 @@
 #include "memory.h"
 #include "ui/debug_log.h"
 
+#include <cmath>
+
 #define INT64_BYTEA(i) \
     (uint8_t)(((i) & 0x00000000000000FFULL)), \
     (uint8_t)(((i) & 0x000000000000FF00ULL) >> 8), \
@@ -14,6 +16,185 @@
     (uint8_t)(((i) & 0xFF00000000000000ULL) >> 56)
 
 bool relax_found = false;
+volatile int32_t g_lazer_relax_hit_seq = 0;
+double g_lazer_relax_last_hit_toff = 0.0;
+bool g_lazer_relax_hold_active = true;
+bool g_lazer_relax_slider_or_spinner = false;
+char g_lazer_relax_last_key = 0;
+
+static uint32_t lazer_relax_rng = 0x517CC1B7u;
+static inline float lazer_relax_rand()
+{
+    uint32_t x = lazer_relax_rng;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    lazer_relax_rng = x;
+    return (float)(x & 0x00FFFFFFu) / (float)0x01000000u;
+}
+
+static void send_lazer_key(char vk_char, DWORD flags)
+{
+    if (!vk_char)
+        return;
+    INPUT inp = {};
+    inp.type = INPUT_KEYBOARD;
+    inp.ki.wVk = (WORD)(unsigned char)vk_char;
+    inp.ki.wScan = (WORD)MapVirtualKeyA((UINT)(unsigned char)vk_char, MAPVK_VK_TO_VSC);
+    inp.ki.dwFlags = flags;
+    SendInput(1, &inp, sizeof(INPUT));
+}
+
+static void get_lazer_key_pair(char &dom_key, char &alt_key)
+{
+    const char k1 = (cfg_relax_lazer_left[0] >= 'A' && cfg_relax_lazer_left[0] <= 'Z') ? cfg_relax_lazer_left[0] : 'Z';
+    const char k2 = (cfg_relax_lazer_right[0] >= 'A' && cfg_relax_lazer_right[0] <= 'Z') ? cfg_relax_lazer_right[0] : 'X';
+    if (cfg_relax_dominant_key == 1)
+    {
+        dom_key = k2;
+        alt_key = k1;
+    }
+    else
+    {
+        dom_key = k1;
+        alt_key = k2;
+    }
+}
+
+static char lazer_active_key = 0;
+static double lazer_keydown_time = -1.0;
+static double lazer_keyup_delay_s = 0.04;
+static double lazer_last_hit_time = -100.0;
+static int lazer_singletap_run = 0;
+static int lazer_alt_run = 0;
+static char lazer_last_chosen_key = 0;
+
+void relax_lazer_release_key()
+{
+    if (lazer_active_key)
+    {
+        send_lazer_key(lazer_active_key, KEYEVENTF_KEYUP);
+        lazer_active_key = 0;
+    }
+}
+
+static char choose_lazer_relax_key(double gap_ms)
+{
+    char dom_key = 0, alt_key = 0;
+    get_lazer_key_pair(dom_key, alt_key);
+    const char other_key = (lazer_last_chosen_key == dom_key) ? alt_key : dom_key;
+    const bool long_break = (gap_ms > 550.0);
+    const bool is_fast_stream = (gap_ms <= (double)ImClamp(cfg_relax_alt_threshold_ms, 110.0f, 260.0f));
+    const bool hard_alt_floor = (gap_ms <= 135.0);
+
+    if (cfg_relax_style == 's')
+    {
+        if (hard_alt_floor || (cfg_relax_alt_streams && is_fast_stream))
+        {
+            if (long_break || !lazer_last_chosen_key)
+                return dom_key;
+            return other_key;
+        }
+        return dom_key;
+    }
+
+    if (hard_alt_floor || (cfg_relax_human_alt && is_fast_stream))
+    {
+        lazer_singletap_run = 0;
+        if (long_break || !lazer_last_chosen_key)
+            return dom_key;
+        return other_key;
+    }
+
+    if (cfg_relax_human_alt && cfg_relax_alt_singletap_bias > 1.0f)
+    {
+        if (long_break || !lazer_last_chosen_key)
+        {
+            lazer_alt_run = 0;
+            lazer_singletap_run = 0;
+            return dom_key;
+        }
+        if (lazer_singletap_run > 0)
+        {
+            lazer_singletap_run--;
+            return lazer_last_chosen_key;
+        }
+        if (lazer_alt_run > 0)
+        {
+            lazer_alt_run--;
+            return other_key;
+        }
+        const float bias = ImClamp(cfg_relax_alt_singletap_bias / 100.0f, 0.0f, 1.0f);
+        if (lazer_relax_rand() < bias)
+        {
+            lazer_singletap_run = 1 + (int)(lazer_relax_rand() * 2.5f);
+            return dom_key;
+        }
+        lazer_alt_run = 2 + (int)(lazer_relax_rand() * 4.0f);
+        return other_key;
+    }
+
+    if (long_break || !lazer_last_chosen_key)
+        return dom_key;
+    return other_key;
+}
+
+void update_relax_lazer()
+{
+    g_lazer_relax_hold_active = (cfg_relax_lock && cfg_relax_hold_sliders);
+
+    static int32_t prev_hit_seq = 0;
+    const int32_t cur_seq = g_lazer_relax_hit_seq;
+
+    DWORD fg_pid = 0;
+    HWND fg_hwnd = GetForegroundWindow();
+    const bool osu_focused = (fg_hwnd != NULL) && (GetWindowThreadProcessId(fg_hwnd, &fg_pid), fg_pid == GetCurrentProcessId());
+    if (!cfg_relax_lock || !cfg_relax_key_sim_lazer || !osu_focused || ImGui::GetIO().WantCaptureMouse)
+    {
+        relax_lazer_release_key();
+        prev_hit_seq = cur_seq;
+        return;
+    }
+
+    const double now = ImGui::GetTime();
+    char released_this_frame = 0;
+    if (lazer_active_key && !g_lazer_relax_slider_or_spinner && lazer_keydown_time > 0.0 && (now - lazer_keydown_time) >= lazer_keyup_delay_s)
+    {
+        released_this_frame = lazer_active_key;
+        relax_lazer_release_key();
+    }
+
+    if (cur_seq != prev_hit_seq)
+    {
+        prev_hit_seq = cur_seq;
+        const double gap_ms = (lazer_last_hit_time > 0.0) ? ((now - lazer_last_hit_time) * 1000.0) : 1000.0;
+        lazer_last_hit_time = now;
+
+        char key_to_press = choose_lazer_relax_key(gap_ms);
+        const char blocked = lazer_active_key ? lazer_active_key : released_this_frame;
+        if (blocked && blocked == key_to_press)
+        {
+            char dom_k = 0, alt_k = 0;
+            get_lazer_key_pair(dom_k, alt_k);
+            key_to_press = (blocked == dom_k) ? alt_k : dom_k;
+        }
+        if (lazer_active_key)
+            relax_lazer_release_key();
+
+        send_lazer_key(key_to_press, 0);
+        lazer_active_key = key_to_press;
+        lazer_last_chosen_key = key_to_press;
+        g_lazer_relax_last_key = key_to_press;
+        lazer_keydown_time = now;
+
+        double hold_ms = (double)ImClamp(cfg_relax_tap_hold_ms, 18.0f, 85.0f) * (0.78 + 0.44 * lazer_relax_rand());
+        if (gap_ms > 10.0 && gap_ms < 250.0 && hold_ms > gap_ms * 0.65)
+            hold_ms = gap_ms * 0.65;
+        if (hold_ms < 14.0)
+            hold_ms = 14.0;
+        lazer_keyup_delay_s = hold_ms / 1000.0;
+    }
+}
 
 bool init_relax(uintptr_t ruleset_base)
 {
@@ -25,10 +206,10 @@ bool init_relax(uintptr_t ruleset_base)
 
     // DrawableHitCircle.CheckForResult(bool userTriggered, double timeOffset)
     // Token 0x060004D4 in osu.Game.Rulesets.Osu.dll (2026.1117.0-lazer)
-    // Aimbot prefix (122 bytes) + Relax prefix (46 bytes) + Original IL (199 bytes) = 367 bytes (0x0000016F)
+    // Aimbot prefix (122 bytes) + Relax prefix (92 bytes) + Original IL (199 bytes) = 413 bytes (0x0000019D)
     uint8_t methodBody[] = {
-        // Fat header: Flags=0x3013 (Fat | InitLocals | Size=3), MaxStack=6, CodeSize=367, LocalSig=0x11000098
-        0x13, 0x30, 0x06, 0x00, 0x6F, 0x01, 0x00, 0x00, 0x98, 0x00, 0x00, 0x11,
+        // Fat header: Flags=0x3013 (Fat | InitLocals | Size=3), MaxStack=6, CodeSize=413, LocalSig=0x11000098
+        0x13, 0x30, 0x06, 0x00, 0x9D, 0x01, 0x00, 0x00, 0x98, 0x00, 0x00, 0x11,
 
         // Aimbot target capture prefix (122 bytes)
         0x21, INT64_BYTEA((uintptr_t)&cfg_aimbot_lock),
@@ -38,13 +219,13 @@ bool init_relax(uintptr_t ruleset_base)
         0x03,
         0x2D, 0x6A,
         0x04,
-        0x23, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x82, 0xC0, // -600.0
-        0x30, 0x5E,
+        0x23, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x95, 0xC0, // -1350.0
+        0x32, 0x5E,                                           // blt.s (skip if timeOffset < -1350.0)
         0x04,
         0x21, INT64_BYTEA((uintptr_t)&g_lazer_best_time_offset),
         0xE0,
         0x4F,
-        0x31, 0x50,
+        0x31, 0x50,                                           // ble.s (skip if timeOffset <= best)
         0x21, INT64_BYTEA((uintptr_t)&g_lazer_best_time_offset),
         0xE0,
         0x04,
@@ -66,24 +247,42 @@ bool init_relax(uintptr_t ruleset_base)
         0x17,
         0x52,
 
-        // Relax prefix (46 bytes): if (cfg_relax_lock && !userTriggered && timeOffset >= g_lazer_relax_offset_ms && HitArea.IsHovered) userTriggered = true;
+        // Relax prefix (92 bytes):
+        //   if (cfg_relax_lock) {
+        //     if (timeOffset < g_lazer_relax_offset_ms) { if (userTriggered) return; }
+        //     else if (!userTriggered && (!cfg_relax_check_pos || HitArea.IsHovered)) {
+        //       userTriggered = true; g_lazer_relax_last_hit_toff = timeOffset; g_lazer_relax_hit_seq++;
+        //     }
+        //   }
         0x21, INT64_BYTEA((uintptr_t)&cfg_relax_lock),
         0xE0,
         0x47,
-        0x2C, 0x21,
-        0x03,
-        0x2D, 0x1E,
+        0x2C, 0x4F,                                           // brfalse.s skip_relax (+79)
         0x04,
         0x21, INT64_BYTEA((uintptr_t)&g_lazer_relax_offset_ms),
         0xE0,
         0x4F,
-        0x30, 0x10,
+        0x32, 0x3D,                                           // blt.s lt_offset (+61)
+        0x03,
+        0x2D, 0x3E,                                           // brtrue.s skip_relax (+62)
+        0x21, INT64_BYTEA((uintptr_t)&cfg_relax_check_pos),
+        0xE0,
+        0x47,
+        0x2C, 0x0D,                                           // brfalse.s do_trigger (+13)
         0x02,
-        0x6F, 0xC5, 0x04, 0x00, 0x06,
-        0x6F, 0xAE, 0x05, 0x00, 0x0A,
-        0x2C, 0x03,
-        0x17,
-        0x10, 0x01,
+        0x6F, 0xC5, 0x04, 0x00, 0x06,                         // get_HitArea()
+        0x6F, 0xAE, 0x05, 0x00, 0x0A,                         // get_IsHovered()
+        0x2C, 0x24,                                           // brfalse.s skip_relax (+36)
+        0x17,                                                 // ldc.i4.1 (do_trigger)
+        0x10, 0x01,                                           // starg.s 1 (userTriggered = true)
+        0x21, INT64_BYTEA((uintptr_t)&g_lazer_relax_last_hit_toff),
+        0xE0, 0x04, 0x57,                                     // g_lazer_relax_last_hit_toff = timeOffset
+        0x21, INT64_BYTEA((uintptr_t)&g_lazer_relax_hit_seq),
+        0xE0, 0x25, 0x4A, 0x17, 0x58, 0x54,                   // g_lazer_relax_hit_seq++
+        0x2B, 0x04,                                           // br.s skip_relax (+4)
+        0x03,                                                 // ldarg.1 (lt_offset)
+        0x2C, 0x01,                                           // brfalse.s skip_relax (+1)
+        0x2A,                                                 // ret (drop premature key trigger)
 
         // Original CheckForResult IL (199 bytes)
         0x03, 0x2D, 0x3F, 0x02, 0x28, 0x13, 0x01, 0x00, 0x0A, 0x6F, 0xD2, 0x03, 0x00, 0x0A, 0x04, 0x6F,
@@ -101,43 +300,80 @@ bool init_relax(uintptr_t ruleset_base)
         0x0A, 0x28, 0xED, 0x00, 0x00, 0x2B, 0x2A
     };
 
-    MEM_ADDRESS_REQUIREMENTS req = {};
-    req.LowestStartingAddress = (PVOID)(ruleset_base);
-    req.HighestEndingAddress = NULL;
-    req.Alignment = 0;
-
-    MEM_EXTENDED_PARAMETER ext[1] = {};
-    ext[0].Type = MemExtendedParameterAddressRequirements;
-    ext[0].Pointer = &req;
-
-    uintptr_t methodBodyLoc = (uintptr_t)VirtualAlloc2(0, 0, sizeof(methodBody), MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READ, ext, 1);
-    if (!methodBodyLoc)
-    {
-        FR_ERROR("relax: VirtualAlloc2 failed: %d", GetLastError());
+    if (!patch_managed_method(ruleset_base, 0x060004D4, methodBody, sizeof(methodBody), "relax"))
         return false;
-    }
 
-    if (!internal_memory_patch((BYTE *)methodBodyLoc, methodBody, sizeof(methodBody)))
-    {
-        FR_ERROR("relax: method body patch failed");
-        return false;
-    }
+    // SliderInputManager.updateTracking(bool) -> Token 0x060005D5 in osu.Game.Rulesets.Osu.dll
+    // Native Relax slider hold: keeps slider Tracking = true when cfg_relax_lock && HeadCircle.Judged && IsMouseInFollowArea
+    uint8_t sliderTrackBody[] = {
+        // Fat header: Flags=0x301B (Fat | InitLocals | MoreSects), MaxStack=6, CodeSize=459 (0x1CB), LocalSig=0x110000B8
+        0x1B, 0x30, 0x06, 0x00, 0xCB, 0x01, 0x00, 0x00, 0xB8, 0x00, 0x00, 0x11,
+        // Original IL [0..370) (370 bytes; EH is within [258..319), unaffected by later insertion)
+        0x02, 0x28, 0xCB, 0x05, 0x00, 0x06, 0x25, 0x2D, 0x04, 0x26, 0x16, 0x2B, 0x05, 0x6F, 0x07, 0x02,
+        0x00, 0x0A, 0x2C, 0x4A, 0x02, 0x7B, 0x22, 0x02, 0x00, 0x04, 0x6F, 0x0F, 0x05, 0x00, 0x06, 0x7B,
+        0x8D, 0x02, 0x00, 0x04, 0x0D, 0x09, 0x12, 0x04, 0x6F, 0xDE, 0x04, 0x00, 0x0A, 0x2C, 0x1D, 0x02,
+        0x28, 0x50, 0x01, 0x00, 0x0A, 0x7B, 0x51, 0x01, 0x00, 0x0A, 0x11, 0x04, 0x7B, 0xDF, 0x04, 0x00,
+        0x0A, 0x34, 0x09, 0x09, 0x6F, 0xE0, 0x04, 0x00, 0x0A, 0x26, 0x2B, 0xD9, 0x02, 0x09, 0x6F, 0xE1,
+        0x04, 0x00, 0x0A, 0x7B, 0xE2, 0x04, 0x00, 0x0A, 0x28, 0xCA, 0x05, 0x00, 0x06, 0x2A, 0x02, 0x28,
+        0xC9, 0x05, 0x00, 0x06, 0x0A, 0x02, 0x28, 0xD6, 0x05, 0x00, 0x06, 0x0B, 0x12, 0x01, 0x28, 0x86,
+        0x01, 0x00, 0x0A, 0x2D, 0x0C, 0x02, 0x7C, 0x1F, 0x02, 0x00, 0x04, 0xFE, 0x15, 0xAB, 0x00, 0x00,
+        0x1B, 0x12, 0x01, 0x28, 0x86, 0x01, 0x00, 0x0A, 0x2C, 0x42, 0x02, 0x7C, 0x1F, 0x02, 0x00, 0x04,
+        0x28, 0x8E, 0x02, 0x00, 0x0A, 0x2D, 0x35, 0x12, 0x01, 0x28, 0x87, 0x01, 0x00, 0x0A, 0x17, 0x2E,
+        0x03, 0x17, 0x2B, 0x01, 0x16, 0x13, 0x05, 0x02, 0x7B, 0x20, 0x02, 0x00, 0x04, 0x11, 0x05, 0x6F,
+        0xA7, 0x01, 0x00, 0x0A, 0x2D, 0x16, 0x02, 0x02, 0x28, 0x50, 0x01, 0x00, 0x0A, 0x7B, 0x51, 0x01,
+        0x00, 0x0A, 0x73, 0x8F, 0x02, 0x00, 0x0A, 0x7D, 0x1F, 0x02, 0x00, 0x04, 0x02, 0x7B, 0x22, 0x02,
+        0x00, 0x04, 0x6F, 0xF3, 0x04, 0x00, 0x06, 0x2D, 0x01, 0x2A, 0x02, 0x7B, 0x20, 0x02, 0x00, 0x04,
+        0x6F, 0xDA, 0x03, 0x00, 0x0A, 0x16, 0x0C, 0x02, 0x7B, 0x22, 0x02, 0x00, 0x04, 0x6F, 0xF3, 0x04,
+        0x00, 0x06, 0x6F, 0x21, 0x00, 0x00, 0x06, 0x13, 0x07, 0x12, 0x07, 0x28, 0xCF, 0x04, 0x00, 0x0A,
+        0x13, 0x06, 0x2B, 0x22, 0x12, 0x06, 0x28, 0xD0, 0x04, 0x00, 0x0A, 0x13, 0x08, 0x02, 0x11, 0x08,
+        0x28, 0xD7, 0x05, 0x00, 0x06, 0x2C, 0x02, 0x17, 0x0C, 0x02, 0x7B, 0x20, 0x02, 0x00, 0x04, 0x11,
+        0x08, 0x6F, 0xDB, 0x03, 0x00, 0x0A, 0x12, 0x06, 0x28, 0xD1, 0x04, 0x00, 0x0A, 0x2D, 0xD5, 0xDE,
+        0x0E, 0x12, 0x06, 0xFE, 0x16, 0x1B, 0x01, 0x00, 0x1B, 0x6F, 0x3E, 0x00, 0x00, 0x0A, 0xDC, 0x02,
+        0x02, 0x7B, 0x22, 0x02, 0x00, 0x04, 0x6F, 0x14, 0x01, 0x00, 0x0A, 0x2C, 0x22, 0x02, 0x28, 0x50,
+        0x01, 0x00, 0x0A, 0x7B, 0x51, 0x01, 0x00, 0x0A, 0x02, 0x7B, 0x22, 0x02, 0x00, 0x04, 0x6F, 0x0E,
+        0x05, 0x00, 0x06, 0x28, 0x18, 0x01, 0x00, 0x0A, 0xFE, 0x03, 0x16, 0xFE, 0x01, 0x2B, 0x01, 0x17,
+        0x03, 0x5F,
+        // Replaced byte [370] (0x08) with (ldloc.2 || (g_lazer_relax_hold_active && this.slider.HeadCircle.Judged)) (30 bytes)
+        0x08,
+        0x21, INT64_BYTEA((uintptr_t)&g_lazer_relax_hold_active), 0xE0, 0x47,
+        0x02, 0x7B, 0x22, 0x02, 0x00, 0x04,                         // this.slider
+        0x6F, 0x10, 0x05, 0x00, 0x06,                               // get_HeadCircle()
+        0x6F, 0xC3, 0x01, 0x00, 0x0A,                               // get_Judged()
+        0x5F,                                                       // and
+        0x60,                                                       // or
+        // Original IL [371..430) (59 bytes)
+        0x5F, 0x28, 0xCA, 0x05, 0x00, 0x06, 0x06, 0x02, 0x28, 0xC9, 0x05, 0x00, 0x06, 0x2E, 0x2B, 0x02,
+        0x7B, 0x22, 0x02, 0x00, 0x04, 0x6F, 0x0F, 0x05, 0x00, 0x06, 0x7B, 0x8D, 0x02, 0x00, 0x04, 0x02,
+        0x28, 0x50, 0x01, 0x00, 0x0A, 0x7B, 0x51, 0x01, 0x00, 0x0A, 0x02, 0x28, 0xC9, 0x05, 0x00, 0x06,
+        0x73, 0xE3, 0x04, 0x00, 0x0A, 0x6F, 0xE4, 0x04, 0x00, 0x0A, 0x2A,
+        // 4-byte alignment padding (459 -> 460) + original Small EH table (16 bytes)
+        0x00,
+        0x01, 0x10, 0x00, 0x00, 0x02, 0x00, 0x02, 0x01, 0x2F, 0x31, 0x01, 0x0E, 0x00, 0x00, 0x00, 0x00
+    };
+    if (!patch_managed_method(ruleset_base, 0x060005D5, sliderTrackBody, sizeof(sliderTrackBody), "relax_slider_track"))
+        FR_ERROR("relax: SliderInputManager.updateTracking patch failed (non-fatal)");
 
-    uint32_t *oldRVA = (uint32_t *)token_to_rva(ruleset_base, 0x060004D4);
-    if (!oldRVA)
-    {
-        FR_ERROR("relax: token_to_rva failed");
-        return false;
-    }
-
-    uint32_t newRVA = (uint32_t)(methodBodyLoc - ruleset_base);
-    FR_INFO("relax old RVA: 0x%08" PRIX32, *oldRVA);
-    FR_INFO("relax new RVA: 0x%08" PRIX32, newRVA);
-    if (!internal_memory_patch(oldRVA, &newRVA, sizeof(uint32_t)))
-    {
-        FR_ERROR("relax: RVA patch failed");
-        return false;
-    }
+    // DrawableSpinner.correctButtonPressed() -> Token 0x060005A9 in osu.Game.Rulesets.Osu.dll
+    // Native Relax spinner button hold regardless of user keybinds
+    uint8_t spinnerBtnBody[] = {
+        // Fat header: Flags=0x301B (Fat | InitLocals | MoreSects), MaxStack=2, CodeSize=95 (0x5F), LocalSig=0x110000B3
+        0x1B, 0x30, 0x02, 0x00, 0x5F, 0x00, 0x00, 0x00, 0xB3, 0x00, 0x00, 0x11,
+        // Prefix (15 bytes): if (g_lazer_relax_hold_active) return true;
+        0x21, INT64_BYTEA((uintptr_t)&g_lazer_relax_hold_active), 0xE0, 0x47,
+        0x2C, 0x02,
+        0x17, 0x2A,
+        // Original IL (80 bytes)
+        0x02, 0x28, 0xF3, 0x04, 0x00, 0x06, 0x2D, 0x02, 0x16, 0x2A, 0x02, 0x28, 0xF3, 0x04, 0x00, 0x06,
+        0x6F, 0x21, 0x00, 0x00, 0x06, 0x0B, 0x12, 0x01, 0x28, 0xCF, 0x04, 0x00, 0x0A, 0x0A, 0x2B, 0x13,
+        0x12, 0x00, 0x28, 0xD0, 0x04, 0x00, 0x0A, 0x0C, 0x08, 0x2C, 0x04, 0x08, 0x17, 0x33, 0x04, 0x17,
+        0x0D, 0xDE, 0x1B, 0x12, 0x00, 0x28, 0xD1, 0x04, 0x00, 0x0A, 0x2D, 0xE4, 0xDE, 0x0E, 0x12, 0x00,
+        0xFE, 0x16, 0x1B, 0x01, 0x00, 0x1B, 0x6F, 0x3E, 0x00, 0x00, 0x0A, 0xDC, 0x16, 0x2A, 0x09, 0x2A,
+        // 4-byte alignment padding (95 -> 96) + shifted Small EH table (+15: try=0x2D..0x4D, handler=0x4D..0x5B)
+        0x00,
+        0x01, 0x10, 0x00, 0x00, 0x02, 0x00, 0x2D, 0x00, 0x20, 0x4D, 0x00, 0x0E, 0x00, 0x00, 0x00, 0x00
+    };
+    if (!patch_managed_method(ruleset_base, 0x060005A9, spinnerBtnBody, sizeof(spinnerBtnBody), "relax_spinner_btn"))
+        FR_ERROR("relax: DrawableSpinner.correctButtonPressed patch failed (non-fatal)");
 
     relax_found = true;
     return true;

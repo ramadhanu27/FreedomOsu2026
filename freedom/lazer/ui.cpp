@@ -143,6 +143,8 @@ inline void init_imgui_fonts()
         if (size == cfg_font_size)
             font = f;
     }
+    if (!font && io.Fonts->Fonts.Size > 0)
+        font = io.Fonts->Fonts.back();
 }
 
 void init_ui(ID3D11Device* p_device, ID3D11DeviceContext* p_context)
@@ -215,10 +217,10 @@ static void colored_if_null(const char *label, uintptr_t ptr, bool draw_label = 
 
 static inline bool SliderFloat(const char* label, float* v, float v_min, float v_max, const char* format = "%.3f", ImGuiSliderFlags flags = 0)
 {
-    ImGui::PushItemWidth(ImGui::GetFontSize() * 11.5f);
+    ImGui::PushItemWidth(ImGui::GetFontSize() * 13.5f);
     bool value_changed = ImGui::SliderFloat(label, v, v_min, v_max, format, flags);
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Ctrl + Klik untuk ketik angka, atau pakai - / +");
+        ImGui::SetTooltip("Ctrl + Klik untuk ketik angka, atau pakai tombol - / +");
     ImGui::PopItemWidth();
 
     float range = v_max - v_min;
@@ -246,7 +248,7 @@ static inline bool SliderFloat(const char* label, float* v, float v_min, float v
     return value_changed;
 }
 
-static void SliderDifficultySetting(DifficultySetting *p)
+static void SliderDifficultySetting(DifficultySetting *p, const char *help_desc = nullptr)
 {
     IM_ASSERT(p != 0);
     ImGui::PushID(p->fmt);
@@ -268,6 +270,8 @@ static void SliderDifficultySetting(DifficultySetting *p)
     if (ImGui::Checkbox("", &p->enabled))
         ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
     ImGui::PopID(); // PushID(p->label)
+    if (help_desc)
+        draw_help_marker(help_desc);
     ImGui::Dummy(ImVec2(0.0f, 5.0f));
 }
 
@@ -306,17 +310,17 @@ void update_ui()
         if (cfg_aimbot_lock)
         {
             ImGui::SameLine();
-            ImGui::TextColored(ImVec4(1.00f, 0.45f, 0.70f, 1.00f), "[AIM]");
+            ImGui::TextColored(aimbot_found ? ImVec4(1.00f, 0.45f, 0.70f, 1.00f) : LOG_ERROR, aimbot_found ? "[AIM]" : "[AIM:ERR]");
         }
         if (cfg_relax_lock)
         {
             ImGui::SameLine();
-            ImGui::TextColored(ImVec4(1.00f, 0.45f, 0.70f, 1.00f), "[RX]");
+            ImGui::TextColored(relax_found ? ImVec4(1.00f, 0.45f, 0.70f, 1.00f) : LOG_ERROR, relax_found ? "[RX]" : "[RX:ERR]");
         }
         if (cfg_timewarp_enabled)
         {
             ImGui::SameLine();
-            ImGui::TextColored(ImVec4(1.00f, 0.45f, 0.70f, 1.00f), "[TW]");
+            ImGui::TextColored(timewarp_found ? ImVec4(1.00f, 0.45f, 0.70f, 1.00f) : LOG_ERROR, timewarp_found ? "[TW]" : "[TW:ERR]");
         }
         if (cfg_pp_counter_enabled)
         {
@@ -334,11 +338,24 @@ void update_ui()
 
     if (menu_open)
     {
-        ImGui::SetNextWindowPos(ImVec2(bar_pos.x, bar_pos.y + bar_height + 6.0f), ImGuiCond_Always);
+        const float fs = ImGui::GetFontSize();
+        const ImVec2 disp = ImGui::GetIO().DisplaySize;
+        const float sidebar_w = fs * 7.2f;
+        const float max_content_w = (disp.x > 260.0f) ? (disp.x * 0.88f - sidebar_w - 44.0f) : (fs * 30.0f);
+        const float content_w = ImClamp(fs * 30.0f, 340.0f, (max_content_w > 340.0f) ? max_content_w : 340.0f);
+        const float max_menu_h = (disp.y > 260.0f) ? (disp.y - bar_pos.y - bar_height - 24.0f) : (fs * 19.5f);
+        const float menu_h = ImClamp(fs * 19.5f, 260.0f, (max_menu_h > 260.0f) ? max_menu_h : 260.0f);
+
+        const float total_est_w = sidebar_w + content_w + 32.0f;
+        float menu_x = bar_pos.x;
+        if (disp.x > 260.0f && menu_x + total_est_w > disp.x - 8.0f)
+            menu_x = (disp.x - total_est_w - 8.0f > 8.0f) ? (disp.x - total_est_w - 8.0f) : 8.0f;
+
+        ImGui::SetNextWindowPos(ImVec2(menu_x, bar_pos.y + bar_height + 6.0f), ImGuiCond_Always);
         ImGui::Begin("##freedom_lazer_menu", 0, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize);
         static MenuTab selected_tab = MenuTab::Difficulty;
 
-        ImGui::BeginChild("##sidebar", ImVec2(ImGui::GetFontSize() * 6.5f, ImGui::GetFontSize() * 14.5f), true);
+        ImGui::BeginChild("##sidebar", ImVec2(sidebar_w, menu_h), true);
 
         const auto update_tab = [](const char *tab_name, MenuTab tab_type, bool highlight = false)
         {
@@ -351,7 +368,7 @@ void update_ui()
                 ImGui::PopStyleColor();
         };
 
-        const auto inactive_tab = [](const char *tab_name)
+        const auto inactive_tab = [](const char *tab_name, const char *reason = "Hook gagal dipasang (cek tab Debug -> Log).")
         {
             ImGui::BeginDisabled();
             ImGui::PushStyleColor(ImGuiCol_Text, LOG_ERROR);
@@ -359,7 +376,7 @@ void update_ui()
             ImGui::PopStyleColor();
             ImGui::EndDisabled();
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                ImGui::SetTooltip("Belum tersedia di build osu!lazer (khusus legacy)");
+                ImGui::SetTooltip("%s", reason);
         };
 
         bool highlight_difficulty = ar_setting.enabled || cs_setting.enabled || od_setting.enabled || dr_setting.enabled;
@@ -368,10 +385,10 @@ void update_ui()
         relax_found ? update_tab("Relax",  MenuTab::Relax, cfg_relax_lock)  : inactive_tab("Relax");
         aimbot_found ? update_tab("Aimbot", MenuTab::Aimbot, cfg_aimbot_lock) : inactive_tab("Aimbot");
         timewarp_found ? update_tab("Timewarp", MenuTab::Timewarp, cfg_timewarp_enabled) : inactive_tab("Timewarp");
-        false ? update_tab("Replay", MenuTab::Replay, cfg_replay_enabled) : inactive_tab("Replay");
+        false ? update_tab("Replay", MenuTab::Replay, cfg_replay_enabled) : inactive_tab("Replay", "Belum tersedia di build osu!lazer (khusus legacy)");
 
         update_tab("Mods", MenuTab::Mods, cfg_flashlight_enabled || cfg_hidden_remover_enabled || cfg_score_multiplier_enabled);
-        update_tab("Misc", MenuTab::Misc, cfg_drpc_enabled);
+        update_tab("Misc", MenuTab::Misc, cfg_drpc_enabled || cfg_pp_counter_enabled);
         update_tab("About", MenuTab::About);
 
         ImGui::Separator();
@@ -384,64 +401,105 @@ void update_ui()
         ImGui::EndChild(); // sidebar
         ImGui::SameLine();
 
-        ImGui::BeginChild("##tab_content", ImVec2(ImGui::GetFontSize() * 20.5f, ImGui::GetFontSize() * 14.5f), true);
+        ImGui::BeginChild("##tab_content", ImVec2(content_w, menu_h), true);
         const char *tab_titles[] = { "Difficulty", "Relax", "Aimbot", "Timewarp", "Replay", "Mods", "Misc", "About", "Debug" };
         ImGui::TextColored(ImVec4(1.00f, 0.45f, 0.70f, 1.00f), "%s", tab_titles[(int)selected_tab]);
         ImGui::Separator();
         ImGui::Dummy(ImVec2(0.0f, 2.0f));
         if (selected_tab == MenuTab::Difficulty)
         {
+            draw_tab_subtitle("Ubah AR, CS, OD, atau HP Drain beatmap secara lokal di osu!lazer. Centang kotak di kanan untuk mengunci nilai.");
             ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetFontSize() * .25f, ImGui::GetFontSize() * .25f));
-            SliderDifficultySetting(&ar_setting);
-            SliderDifficultySetting(&cs_setting);
-            SliderDifficultySetting(&od_setting);
-            SliderDifficultySetting(&dr_setting);
+            SliderDifficultySetting(&ar_setting, "Approach Rate (AR): kecepatan muncul & menyusutnya approach circle.");
+            SliderDifficultySetting(&cs_setting, "Circle Size (CS): ukuran lingkaran (angka lebih kecil = lingkaran lebih besar).");
+            SliderDifficultySetting(&od_setting, "Overall Difficulty (OD): ketatnya jendela akurasi 300/100/50.");
+            SliderDifficultySetting(&dr_setting, "HP Drain (DR): kecepatan berkurangnya bar darah saat bermain.");
             ImGui::PopStyleVar();
         }
         if (selected_tab == MenuTab::Relax)
         {
+            draw_tab_subtitle("Otomatis mengeksekusi hit sesuai ritme beatmap pada osu!lazer. Arahkan mouse ke (?) untuk panduan tiap opsi.");
             if (ImGui::Checkbox("Enable", &cfg_relax_lock))
+            {
+                if (!cfg_relax_lock)
+                    relax_lazer_release_key();
                 ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
-            ImGui::Dummy(ImVec2(0.0f, 5.0f));
-            SliderFloat("##relax_timing_spread", &cfg_relax_timing_spread, 0.0f, 60.0f, "Timing Spread: %.0f ms");
-            if (ImGui::IsItemDeactivatedAfterEdit())
+            }
+            draw_help_marker("Aktifkan/matikan fitur auto-hit Relax di osu!lazer.");
+            ImGui::SameLine();
+            if (ImGui::Checkbox("Check Cursor Position", &cfg_relax_check_pos))
                 ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+            draw_help_marker("Hanya mengetuk saat kursor berada di dalam lingkaran.\nMatikan untuk mode pure timing-assist.");
+
+            if (ImGui::Checkbox("Auto-Hold Sliders & Spinners", &cfg_relax_hold_sliders))
+                ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+            draw_help_marker("Menahan tracking slider & tombol spinner secara otomatis ketika Relax aktif.");
+            ImGui::SameLine();
+            if (ImGui::Checkbox("Simulate Key Overlay", &cfg_relax_key_sim_lazer))
+            {
+                if (!cfg_relax_key_sim_lazer)
+                    relax_lazer_release_key();
+                ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+            }
+            draw_help_marker("Mengirim ketukan K1/K2 agar Key Overlay osu!lazer ikut menyala natural sesuai pola SingleTap/Alternate.");
+
+            draw_relax_shared_settings_ui(true, cfg_relax_lazer_left, cfg_relax_lazer_right);
+
+            ImGui::Dummy(ImVec2(.0f, 4.f));
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            const char disp_k = g_lazer_relax_last_key ? g_lazer_relax_last_key : (cfg_relax_lazer_left[0] ? cfg_relax_lazer_left[0] : 'Z');
+            ImGui::TextWrapped("Target Off: %+.1f ms | Last Hit: %+.1f ms | Key: %c | Hits: %d",
+                g_lazer_relax_offset_ms, g_lazer_relax_last_hit_toff, disp_k, (int)g_lazer_relax_hit_seq);
+            ImGui::PopStyleColor();
         }
         if (selected_tab == MenuTab::Aimbot)
         {
+            draw_tab_subtitle("Auto-aim bergaya pen tablet untuk osu!lazer (mengalir halus di map pelan & otomatis snappy di jump cepat).");
             if (ImGui::Checkbox("Enable", &cfg_aimbot_lock))
                 ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+            draw_help_marker("Aktifkan/matikan auto-aim kursor pada osu!lazer.");
             ImGui::Dummy(ImVec2(0.0f, 5.0f));
-            SliderFloat("##fraction_modifier", &cfg_fraction_modifier, .01f, 2.f, "Cursor Delay: %.2f");
+            SliderFloat("##fraction_modifier", &cfg_fraction_modifier, .01f, 5.f, "Cursor Delay: %.2f");
             if (ImGui::IsItemDeactivatedAfterEdit())
                 ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+            draw_help_marker("Mengatur kehalusan & kecepatan pendekatan kursor ke circle:\n- 0.20 - 0.50: cepat & snappy\n- 0.80 - 2.00: mengalir halus seimbang\n- 3.00 - 5.00: mengalir sangat halus mengikuti approach circle di map pelan");
+            ImGui::Dummy(ImVec2(0.0f, 0.5f));
+            draw_aimbot_spinner_settings_ui();
             ImGui::Dummy(ImVec2(0.0f, 5.0f));
             draw_aimbot_idle_settings_ui();
             ImGui::Dummy(ImVec2(.0f, .5f));
             SliderFloat("##aimbot_arc", &cfg_aimbot_arc_strength, 0.0f, 0.25f, "Curve Strength: %.2f");
             if (ImGui::IsItemDeactivatedAfterEdit())
                 ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+            draw_help_marker("Besar lengkungan alami mengikuti poros pergelangan tangan.\nRekomendasi pen tablet: 0.08 - 0.16.");
             ImGui::Dummy(ImVec2(.0f, .5f));
             SliderFloat("##aimbot_offset", &cfg_aimbot_random_offset, 0.0f, 25.0f, "Random Offset: %.1f");
             if (ImGui::IsItemDeactivatedAfterEdit())
                 ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+            draw_help_marker("Acakan titik mendarat di dalam lingkaran agar tidak selalu tepat di pixel tengah.\nRekomendasi: 5.0 - 9.0.");
+            ImGui::Dummy(ImVec2(0.0f, 5.0f));
+            draw_aimbot_tablet_settings_ui();
             ImGui::Dummy(ImVec2(.0f, 4.f));
-            ImGui::TextDisabled("Target: (%.1f, %.1f) | Tgt: %d | tOff: %.0fms",
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            ImGui::TextWrapped("Target: (%.1f, %.1f) | Tgt: %d | tOff: %.0fms",
                 g_lazer_debug_tx, g_lazer_debug_ty, g_lazer_debug_count, g_lazer_debug_time_off);
-            ImGui::TextDisabled("Ovr: %d (%.0f,%.0f) | Mov: %d | Upd: %d | Aply: %d",
+            ImGui::TextWrapped("Ovr: %d (%.0f,%.0f) | Mov: %d | Upd: %d | Aply: %d",
                 (int)g_lazer_aim_override, g_lazer_aim_vec2[0], g_lazer_aim_vec2[1],
                 g_lazer_debug_move_count, g_lazer_cursor_update_count, g_lazer_cursor_apply_count);
+            ImGui::PopStyleColor();
         }
         if (selected_tab == MenuTab::Timewarp)
         {
+            draw_tab_subtitle("Ubah kecepatan pemutaran gameplay osu!lazer secara dinamis.");
             if (ImGui::Checkbox("Enable", &cfg_timewarp_enabled))
                 ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+            draw_help_marker("Aktifkan pengubah kecepatan gameplay Timewarp.");
             ImGui::Dummy(ImVec2(0.0f, 5.0f));
             static double p_min = 0.1;
             static double p_max = 2.0;
             static double timewarp_playback_rate = cfg_timewarp_playback_rate / 100.0;
             cfg_timewarp_rate_lazer = timewarp_playback_rate;
-            ImGui::PushItemWidth(ImGui::GetFontSize() * 11.5f);
+            ImGui::PushItemWidth(ImGui::GetFontSize() * 13.5f);
             if (ImGui::SliderScalar("##timewarp_scale", ImGuiDataType_Double, &timewarp_playback_rate, &p_min, &p_max, "Timewarp Scale: %.2lf"))
             {
                 cfg_timewarp_playback_rate = timewarp_playback_rate * 100.0;
@@ -466,11 +524,16 @@ void update_ui()
                 cfg_timewarp_rate_lazer = timewarp_playback_rate;
                 ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
             }
+            draw_help_marker("Skala kecepatan: < 1.0 lebih lambat, 1.0 normal, > 1.0 lebih cepat.");
         }
         if (selected_tab == MenuTab::Replay) {}
-        if (selected_tab == MenuTab::Mods) {}
+        if (selected_tab == MenuTab::Mods)
+        {
+            draw_tab_subtitle("Opsi Mods belum tersedia pada build osu!lazer (khusus osu! legacy).");
+        }
         if (selected_tab == MenuTab::Misc)
         {
+            draw_tab_subtitle("Pengaturan ukuran huruf menu, pelepasan DLL, dan Live PP Counter (tosu).");
             static char preview_font_size[16] = {0};
             stbsp_snprintf(preview_font_size, 16, "Font Size: %dpx", (int)ImGui::GetFontSize());
             ImGui::PushItemWidth(ImGui::GetFontSize() * 16.f);
@@ -495,16 +558,11 @@ void update_ui()
                 ImGui::EndCombo();
             }
             ImGui::PopItemWidth();
+            draw_help_marker("Ukuran huruf seluruh menu Freedom (16px - 30px). Lebar menu otomatis menyesuaikan layar.");
             ImGui::Dummy(ImVec2(.0f, 10.f));
-            // TODO(Ciremun): rescan impl
-            // if (ImGui::Button("Rescan Memory"))
-            // {
-            //     destroy_hooks_except_swap();
-            //     CloseHandle(CreateThread(0, 0, (LPTHREAD_START_ROUTINE)init_hooks, 0, 0 ,0));
-            // }
-            // ImGui::SameLine(.0f, ImGui::GetFontSize());
             if (ImGui::Button("Unload DLL"))
                 unload_dll();
+            draw_help_marker("Melepas Freedom dari proses osu!lazer dengan aman tanpa menutup game.");
             ImGui::Dummy(ImVec2(.0f, 8.f));
             ImGui::Separator();
             draw_pp_settings_ui();
@@ -512,6 +570,7 @@ void update_ui()
         }
         if (selected_tab == MenuTab::About)
         {
+            draw_tab_subtitle("Informasi versi Freedom untuk osu!lazer.");
             ImGui::Text("Ciremun's Freedom " FR_VERSION);
         }
         ImGui::EndChild(); // tab_content

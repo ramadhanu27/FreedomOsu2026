@@ -1,4 +1,5 @@
 #include "lazer/sharp.h"
+#include "memory.h"
 
 #pragma pack(push, 1)
 typedef struct {
@@ -131,4 +132,82 @@ uint32_t *token_to_rva(uintptr_t base, uint32_t token)
         return 0;
 
     return (uint32_t *)(ctx.method_table + (row_idx - 1) * ctx.row_size);
+}
+
+static uintptr_t alloc_near_module(uintptr_t base, size_t size, const char *name)
+{
+    SYSTEM_INFO si = {};
+    GetSystemInfo(&si);
+    const uintptr_t gran = (si.dwAllocationGranularity >= 0x10000) ? (uintptr_t)si.dwAllocationGranularity : 0x10000ULL;
+    const uintptr_t max_addr = (uintptr_t)si.lpMaximumApplicationAddress;
+    // VirtualAlloc2 requires HighestEndingAddress + 1 to be allocation-granularity aligned
+    const uintptr_t max_end = (max_addr > gran) ? (((max_addr + 1ULL) & ~(gran - 1ULL)) - 1ULL) : max_addr;
+    const uintptr_t lo = (base + gran - 1ULL) & ~(gran - 1ULL);
+
+    const uintptr_t spans[2] = { 0x7FFF0000ULL, 0xFFFF0000ULL };
+    DWORD last_err = 0;
+    for (uintptr_t span : spans)
+    {
+        uintptr_t raw_hi = (base <= (UINTPTR_MAX - span)) ? (base + span) : max_end;
+        uintptr_t hi = raw_hi & ~(gran - 1ULL);
+        if (hi == 0)
+            continue;
+        hi -= 1ULL;
+        if (hi > max_end)
+            hi = max_end;
+        if (hi <= lo)
+            continue;
+
+        MEM_ADDRESS_REQUIREMENTS req = {};
+        req.LowestStartingAddress = (PVOID)lo;
+        req.HighestEndingAddress = (PVOID)hi;
+        req.Alignment = 0;
+
+        MEM_EXTENDED_PARAMETER ext[1] = {};
+        ext[0].Type = MemExtendedParameterAddressRequirements;
+        ext[0].Pointer = &req;
+
+        uintptr_t loc = (uintptr_t)VirtualAlloc2(0, 0, size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READ, ext, 1);
+        if (loc)
+        {
+            if (loc >= base && (loc - base) <= 0xFFFFFFFFULL)
+                return loc;
+            VirtualFree((LPVOID)loc, 0, MEM_RELEASE);
+        }
+        last_err = GetLastError();
+    }
+
+    FR_ERROR("%s: VirtualAlloc2 failed: %lu", name, (unsigned long)last_err);
+    return 0;
+}
+
+bool patch_managed_method(uintptr_t base, uint32_t token, void *method_body, size_t body_size, const char *name)
+{
+    uintptr_t methodBodyLoc = alloc_near_module(base, body_size, name);
+    if (!methodBodyLoc)
+        return false;
+
+    if (!internal_memory_patch((BYTE *)methodBodyLoc, method_body, (unsigned int)body_size))
+    {
+        FR_ERROR("%s: method body patch failed", name);
+        return false;
+    }
+
+    uint32_t *oldRVA = token_to_rva(base, token);
+    if (!oldRVA)
+    {
+        FR_ERROR("%s: token_to_rva failed (0x%08" PRIX32 ")", name, token);
+        return false;
+    }
+
+    uint32_t newRVA = (uint32_t)(methodBodyLoc - base);
+    FR_INFO("%s old RVA: 0x%08" PRIX32, name, *oldRVA);
+    FR_INFO("%s new RVA: 0x%08" PRIX32, name, newRVA);
+    if (!internal_memory_patch(oldRVA, &newRVA, sizeof(uint32_t)))
+    {
+        FR_ERROR("%s: RVA patch failed", name);
+        return false;
+    }
+
+    return true;
 }

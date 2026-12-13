@@ -41,43 +41,8 @@ bool init_timewarp(uintptr_t base)
         0x2A                                                        // ret
     };
 
-    MEM_ADDRESS_REQUIREMENTS req = {};
-    req.LowestStartingAddress = (PVOID)(base);
-    req.HighestEndingAddress = NULL;
-    req.Alignment = 0;
-
-    MEM_EXTENDED_PARAMETER ext[1] = {};
-    ext[0].Type = MemExtendedParameterAddressRequirements;
-    ext[0].Pointer = &req;
-
-    uintptr_t methodBodyLoc = (uintptr_t)VirtualAlloc2(0, 0, sizeof(methodBody), MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READ, ext, 1);
-    if (!methodBodyLoc)
-    {
-        FR_ERROR("timewarp: VirtualAlloc2 failed: %d", GetLastError());
+    if (!patch_managed_method(base, 0x0600C476, methodBody, sizeof(methodBody), "timewarp"))
         return false;
-    }
-
-    if (!internal_memory_patch((BYTE *)methodBodyLoc, methodBody, sizeof(methodBody)))
-    {
-        FR_ERROR("timewarp: method body patch failed");
-        return false;
-    }
-
-    uint32_t *oldRVA = (uint32_t *)token_to_rva(base, 0x0600C476);
-    if (!oldRVA)
-    {
-        FR_ERROR("timewarp: token_to_rva failed");
-        return false;
-    }
-
-    uint32_t newRVA = (uint32_t)(methodBodyLoc - base);
-    FR_INFO("timewarp old RVA: 0x%08" PRIX32, *oldRVA);
-    FR_INFO("timewarp new RVA: 0x%08" PRIX32, newRVA);
-    if (!internal_memory_patch(oldRVA, &newRVA, sizeof(uint32_t)))
-    {
-        FR_ERROR("timewarp: RVA patch failed");
-        return false;
-    }
 
     timewarp_found = true;
     return true;

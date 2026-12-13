@@ -81,6 +81,8 @@ struct Circle
     int32_t start_time = 0;
     int32_t end_time = 0;
     bool clicked = false;
+    bool skip_miss = false;
+    int32_t planned_hit_off_ms = 0;
     bool new_combo = false;
     HitObjectType type;
     Vector2<float> position;
@@ -93,6 +95,8 @@ struct BeatmapData
     bool ready = false;
     float hit_object_radius = .0f;
     float scaled_hit_object_radius = .0f;
+    float approach_rate = 9.0f;
+    float overall_difficulty = 5.0f;
     Mods mods;
 
     void clear();

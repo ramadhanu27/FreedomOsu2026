@@ -61,49 +61,5 @@ bool init_difficulty(uintptr_t base)
         0x00, 0x00, 0x00, 0x00
     };
 
-    MEM_ADDRESS_REQUIREMENTS req = {};
-    req.LowestStartingAddress = (PVOID)(base);
-    req.HighestEndingAddress = NULL; // TODO(Ciremun): Set upper limit
-    req.Alignment = 0;  // Aligns on the system allocation granularity
-
-    MEM_EXTENDED_PARAMETER ext[1] = {};
-    ext[0].Type = MemExtendedParameterAddressRequirements;
-    ext[0].Pointer = &req;
-
-    // TODO(Ciremun): VirtualAlloc2 alternative
-    uintptr_t methodBodyLoc = (uintptr_t)VirtualAlloc2(0, 0, sizeof(methodBody), MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READ, ext, 1);
-    if (methodBodyLoc == NULL)
-    {
-        FR_ERROR("VirtualAlloc2 failed: %d", GetLastError());
-        return false;
-    }
-
-    FR_INFO("difficulty new method body: %" PRIXPTR, methodBodyLoc);
-    FR_INFO("difficulty base: %" PRIXPTR, base);
-    FR_INFO("difficulty diff: %" PRIXPTR, methodBodyLoc - base);
-    if (!internal_memory_patch((BYTE *)methodBodyLoc, methodBody, sizeof(methodBody)))
-    {
-        FR_ERROR("difficulty: method body patch failed");
-        return false;
-    }
-
-    // TODO(Ciremun): C header
-    // NOTE(Ciremun): GetPlayableBeatmap Token
-    uint32_t *oldRVA = (uint32_t *)token_to_rva(base, 0x0600C590);
-    if (!oldRVA)
-    {
-        FR_ERROR("difficulty: token_to_rva failed");
-        return false;
-    }
-    uint32_t newRVA = (uint32_t)(methodBodyLoc - base);
-
-    FR_INFO("difficulty old RVA: 0x%08" PRIX32, *oldRVA);
-    FR_INFO("difficulty new RVA: 0x%08" PRIX32, newRVA);
-    if (!internal_memory_patch(oldRVA, &newRVA, sizeof(uint32_t)))
-    {
-        FR_ERROR("difficulty: RVA patch failed");
-        return false;
-    }
-
-    return true;
+    return patch_managed_method(base, 0x0600C590, methodBody, sizeof(methodBody), "difficulty");
 }
