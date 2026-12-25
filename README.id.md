@@ -2,7 +2,7 @@
 
 # Freedom (FreedomOsu2026)
 
-**Mod internal osu! untuk osu!stable (Legacy x86) & osu!lazer (x64)** — pengubah difficulty realtime, aimbot manusiawi ala pen tablet/mouse, relax manusiawi dengan kontrol akurasi, PP counter, dan lainnya.
+**Mpd internal osu! untuk osu!stable (Legacy x86) & osu!lazer (x64)** — pengubah difficulty realtime, aimbot manusiawi ala pen tablet/mouse, relax manusiawi dengan kontrol akurasi, PP counter, dan lainnya.
 
 > Dilanjutkan dari [Ciremun/freedom](https://github.com/Ciremun/freedom).
 
