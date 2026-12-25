@@ -1,4 +1,5 @@
 #include "legacy/hitobject.h"
+#include "features/replay_motion.h"
 
 BeatmapData current_beatmap;
 ReplayData current_replay;
@@ -67,9 +68,11 @@ void process_hitobject()
         start_parse_replay = false;
     }
 
+    update_replay_recorder_legacy();
+
     if ((cfg_relax_lock || cfg_aimbot_lock || cfg_replay_enabled) && scene_is_game(current_scene_ptr) && is_playing(audio_time_ptr) && !is_replay_mode(osu_manager_ptr))
     {
-        if (cfg_replay_enabled && current_replay.ready)
+        if (cfg_replay_enabled && (current_replay.ready || g_replay_motion.get_status().has_loaded))
             update_replay();
 
         if ((cfg_relax_lock || cfg_aimbot_lock) && !current_beatmap.hit_objects.empty())

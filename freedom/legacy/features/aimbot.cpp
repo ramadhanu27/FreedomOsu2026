@@ -1,5 +1,7 @@
 #include "legacy/features/aimbot.h"
 #include "legacy/hitobject.h"
+#include "features/idle_bot.h"
+#include "features/replay_motion.h"
 
 #include <algorithm>
 #include <cmath>
@@ -32,6 +34,46 @@ static bool path_initialized = false;
 static bool was_idling = false;
 
 static Vector2<float> last_aim_screen_pos(.0f, .0f);
+
+struct LegacyMimicStyle
+{
+    float arc_strength = 0.25f;
+    float overshoot_pct = 60.0f;
+    float pace_mul = 1.0f;
+    float tremor_mul = 1.0f;
+    bool is_mouse = false;
+    bool is_hover = false;
+};
+
+static inline LegacyMimicStyle get_legacy_effective_style()
+{
+    LegacyMimicStyle st;
+    st.arc_strength = cfg_aimbot_arc_strength;
+    st.overshoot_pct = cfg_aimbot_overshoot;
+    st.is_mouse = (cfg_aimbot_device != 0);
+    st.is_hover = (!st.is_mouse && cfg_aimbot_pen_grip != 0);
+
+    if (!cfg_replay_mimic_style)
+        return st;
+
+    const MotionProfile prof = g_replay_motion.get_active_profile();
+    if (!prof.valid)
+        return st;
+
+    const float b = ImClamp(cfg_replay_mimic_blend / 100.0f, 0.0f, 1.0f);
+    st.arc_strength = st.arc_strength * (1.0f - b) + ImClamp(prof.avg_arc_ratio, 0.03f, 0.60f) * b;
+    st.overshoot_pct = st.overshoot_pct * (1.0f - b) + ImClamp(prof.avg_overshoot_ratio * 100.0f, 0.0f, 100.0f) * b;
+    const float target_pace = ImClamp(520.0f / (prof.cruise_speed_pf > 180.0f ? prof.cruise_speed_pf : 180.0f), 0.72f, 1.38f);
+    st.pace_mul = 1.0f * (1.0f - b) + target_pace * b;
+    const float target_trem = ImClamp(prof.micro_shake_rms_pf / 0.30f, 0.50f, 1.90f);
+    st.tremor_mul = 1.0f * (1.0f - b) + target_trem * b;
+    if (b >= 0.50f)
+    {
+        st.is_mouse = (prof.suggested_device != 0);
+        st.is_hover = (!st.is_mouse && prof.suggested_grip != 0);
+    }
+    return st;
+}
 static bool has_last_aim_pos = false;
 static double last_aim_update_time = -1.0;
 
@@ -84,32 +126,9 @@ static inline float get_wander_speed()
     return s;
 }
 
-enum class IdleBehaviorState
-{
-    SmoothFlow = 0,
-    RestPause,
-    GentleDrift,
-    WristFidget,
-    PreAimApproach
-};
-
-static IdleBehaviorState idle_state = IdleBehaviorState::SmoothFlow;
+static IdleBotEngine legacy_idle_bot;
 static Vector2<float> idle_pos_pf(256.0f, 192.0f);
 static Vector2<float> idle_vel_pf(.0f, .0f);
-static Vector2<float> idle_anchor_pf(256.0f, 192.0f);
-static Vector2<float> idle_drift_start_pf(256.0f, 192.0f);
-static Vector2<float> idle_drift_ctrl_pf(256.0f, 192.0f);
-static float idle_state_elapsed = 0.0f;
-static float idle_state_duration = 2.0f;
-static float idle_flow_phase = 0.0f;
-static float idle_flow_subphase = 0.0f;
-static float idle_flow_dir = 1.0f;
-static float idle_flow_ratio = 1.0f;
-static float idle_flow_ratio_target = 1.0f;
-static float idle_fatigue_score = 0.0f;
-static float idle_fidget_freq = 16.0f;
-static float idle_fidget_angle = 0.0f;
-static bool idle_preaim_active = false;
 static double last_idle_step_time = -1.0;
 static bool wander_initialized = false;
 
@@ -167,8 +186,10 @@ static Vector2<float> step_pen_tremor_pf(float dt, float amp_scale)
     if (dt > 0.05f)
         dt = 0.05f;
 
-    const bool is_mouse = (cfg_aimbot_device != 0);
-    const bool is_hover = (!is_mouse && cfg_aimbot_pen_grip != 0);
+    const LegacyMimicStyle eff_tr = get_legacy_effective_style();
+    const bool is_mouse = eff_tr.is_mouse;
+    const bool is_hover = eff_tr.is_hover;
+    const float eff_amp = amp_scale * eff_tr.tremor_mul;
     const float nerve = get_legacy_nerve_scale();
     const float slow_theta = is_mouse ? 6.0f : (is_hover ? 3.2f : 4.8f);
     const float slow_sigma = is_mouse ? 0.22f : (is_hover ? (1.05f * nerve) : 0.32f);
@@ -190,9 +211,9 @@ static Vector2<float> step_pen_tremor_pf(float dt, float amp_scale)
     tremor_fast_pf.x = tremor_fast_pf.x * e_fast + tremor_drive_pf.x * (1.0f - e_fast);
     tremor_fast_pf.y = tremor_fast_pf.y * e_fast + tremor_drive_pf.y * (1.0f - e_fast);
 
-    Vector2<float> out((tremor_slow_pf.x + tremor_fast_pf.x) * amp_scale,
-                       (tremor_slow_pf.y + tremor_fast_pf.y) * amp_scale);
-    const float max_pf = (is_mouse ? 0.65f : (is_hover ? (2.6f * nerve) : 0.90f)) * ((amp_scale > 0.05f) ? amp_scale : 0.05f);
+    Vector2<float> out((tremor_slow_pf.x + tremor_fast_pf.x) * eff_amp,
+                       (tremor_slow_pf.y + tremor_fast_pf.y) * eff_amp);
+    const float max_pf = (is_mouse ? 0.65f : (is_hover ? (2.6f * nerve) : 0.90f)) * ((eff_amp > 0.05f) ? eff_amp : 0.05f);
     const float len_sq = out.x * out.x + out.y * out.y;
     if (len_sq > max_pf * max_pf && len_sq > 1.0e-6f)
     {
@@ -249,8 +270,9 @@ static inline float tablet_flick_ease(float t, bool keep_motion)
 {
     if (t <= 0.0f) return 0.0f;
     if (t >= 1.0f) return 1.0f;
-    const bool is_mouse = (cfg_aimbot_device != 0);
-    const bool is_hover = (!is_mouse && cfg_aimbot_pen_grip != 0);
+    const LegacyMimicStyle eff_tr = get_legacy_effective_style();
+    const bool is_mouse = eff_tr.is_mouse;
+    const bool is_hover = eff_tr.is_hover;
     const float p = is_mouse ? 1.22f : (is_hover ? 1.34f : 1.26f);
     const float u = 1.0f - std::pow(1.0f - t, p);
     float s = smoothstep_unit(u);
@@ -290,16 +312,16 @@ static inline float bounce_next_lobe(float raw_t)
     return sinf(u * 3.14159265f) * (1.0f - 0.35f * u);
 }
 
-// Adaptive easing: snappy ballistic pen flick on fast jumps, silky gentle glide on slow approaches
+// Unified continuous-flow easing: keeps DT's smooth velocity-carrying feel across DT, NoMod, and HT
 static inline float tablet_adaptive_ease(float raw_t, bool keep_motion, float move_dur_s)
 {
-    const float fast_e = tablet_flick_ease(raw_t, keep_motion);
-    const float glide_blend = ImClamp((move_dur_s - 0.09f) / 0.16f, 0.0f, 1.0f);
+    const float fast_e = tablet_flick_ease(raw_t, true);
+    const float glide_blend = ImClamp((move_dur_s - 0.14f) / 0.30f, 0.0f, 1.0f);
     if (glide_blend <= 0.001f)
         return fast_e;
-    const float sm = smootherstep(raw_t);
-    const float smooth_e = keep_motion ? (0.20f * raw_t + 0.80f * sm) : sm;
-    return fast_e + (smooth_e - fast_e) * glide_blend;
+    const float flow_e = 0.44f * raw_t + 0.56f * smoothstep_unit(raw_t);
+    const float target_e = keep_motion ? flow_e : (0.34f * raw_t + 0.66f * smoothstep_unit(raw_t));
+    return fast_e + (target_e - fast_e) * glide_blend;
 }
 
 static inline float eval_human_time_curve(float raw_t, bool keep_motion, float move_dur_s, float skew)
@@ -474,8 +496,9 @@ static bool try_update_stream_ribbon(const Vector2<float> &cursor_pos, int32_t a
         return false;
 
     const float radius_pf = get_safe_hit_radius_pf();
-    const bool is_mouse = (cfg_aimbot_device != 0);
-    const bool is_hover = (!is_mouse && cfg_aimbot_pen_grip != 0);
+    const LegacyMimicStyle eff_tr = get_legacy_effective_style();
+    const bool is_mouse = eff_tr.is_mouse;
+    const bool is_hover = eff_tr.is_hover;
     const float tension = is_mouse ? 0.82f : (is_hover ? 1.04f : 0.90f);
 
     const Vector2<float> s0 = eval_stream_knot_screen(p0, radius_pf);
@@ -582,8 +605,9 @@ static void init_path(const Vector2<float> &cursor_pos, const Vector2<float> &ba
     cur_path_skew = (next_rand_unit() - 0.5f) * 0.20f;
 
     const float rate = get_playback_rate();
-    const bool is_mouse = (cfg_aimbot_device != 0);
-    const bool is_hover = (!is_mouse && cfg_aimbot_pen_grip != 0);
+    const LegacyMimicStyle eff_tr = get_legacy_effective_style();
+    const bool is_mouse = eff_tr.is_mouse;
+    const bool is_hover = eff_tr.is_hover;
     const float radius_pf = get_safe_hit_radius_pf();
     const float safe_offset_pf = radius_pf * 0.70f;
     const size_t idx = current_beatmap.hit_object_idx;
@@ -747,9 +771,10 @@ static void init_path(const Vector2<float> &cursor_pos, const Vector2<float> &ba
     float travel_pf_dist = std::sqrt(travel_pf_dx * travel_pf_dx + travel_pf_dy * travel_pf_dy);
     path_started_in_motion = has_prev_tangent;
 
+    const LegacyMimicStyle eff_style = get_legacy_effective_style();
     // Fitts's-Law fast baseline + tempo-adaptive smooth glide on slow/relaxed maps controlled by Cursor Delay
     const float variance = 0.93f + 0.14f * next_rand_unit();
-    const float ballistic_duration = ImClamp(estimate_ballistic_duration_sec(travel_pf_dist, radius_pf, rate) * variance, 0.045f, 0.26f);
+    const float ballistic_duration = ImClamp(estimate_ballistic_duration_sec(travel_pf_dist, radius_pf, rate) * eff_style.pace_mul * variance, 0.045f, 0.26f);
 
     const float planned_early_ms = (cfg_relax_lock && has_cur && current_beatmap.hit_objects[idx].planned_hit_off_ms < 0)
         ? (-(float)current_beatmap.hit_objects[idx].planned_hit_off_ms / (std::max)(rate, 0.4f))
@@ -788,25 +813,20 @@ static void init_path(const Vector2<float> &cursor_pos, const Vector2<float> &ba
     else
     {
         float margin_ms = (cfg_relax_lock && cfg_relax_timing_spread > 0.0f)
-            ? ImClamp(cfg_relax_timing_spread * 0.50f + 12.0f + early_bias_ms, 22.0f, 48.0f)
-            : ImClamp(26.0f + early_bias_ms, 26.0f, 44.0f);
-        if (planned_early_ms > 12.0f && margin_ms < planned_early_ms + 10.0f)
-            margin_ms = planned_early_ms + 10.0f;
+            ? ImClamp(cfg_relax_timing_spread * 0.25f + 6.0f + early_bias_ms, 8.0f, 22.0f)
+            : ImClamp(8.0f + early_bias_ms, 8.0f, 18.0f);
+        if (planned_early_ms > 12.0f && margin_ms < planned_early_ms + 8.0f)
+            margin_ms = planned_early_ms + 8.0f;
         const float min_human_dur = (travel_pf_dist > 24.0f) ? ImClamp(travel_pf_dist / 2450.0f, 0.048f, 0.24f) : 0.032f;
         float max_safe_duration = ((float)(time_left_ms - (int32_t)(margin_ms * rate)) / 1000.0f) / rate;
         if (max_safe_duration < min_human_dur)
             max_safe_duration = min_human_dur;
 
-        // On slow/relaxed gaps, let cursor glide continuously toward the circle instead of waiting frozen then jumping
-        const float fill_ratio = get_smooth_glide_fill_ratio();
-        const float dist_glide_scale = ImClamp(0.45f + travel_pf_dist / 260.0f, 0.45f, 1.0f);
-        float smooth_glide_dur = (max_safe_duration > 0.07f) ? ((max_safe_duration - 0.048f) * fill_ratio * dist_glide_scale) : 0.0f;
-        if (smooth_glide_dur > 0.76f)
-            smooth_glide_dur = 0.76f;
-        const float desired_duration = (smooth_glide_dur > ballistic_duration) ? smooth_glide_dur : ballistic_duration;
+        // Uniform continuous glide (~97% of real remaining time) matches DT's non-stopping flow across NoMod, DT, and HT
+        const float continuous_dur = (max_safe_duration > 0.03f) ? (max_safe_duration * 0.97f) : max_safe_duration;
+        const float desired_duration = (continuous_dur > ballistic_duration) ? continuous_dur : ballistic_duration;
         active_move_duration = (desired_duration < max_safe_duration) ? desired_duration : max_safe_duration;
-        if (active_move_duration < min_human_dur)
-            active_move_duration = min_human_dur;
+        active_move_duration = ImClamp(active_move_duration, min_human_dur, 1.35f);
     }
 
     const float T = (active_move_duration > 1.0e-4f) ? active_move_duration : 1.0e-4f;
@@ -883,7 +903,7 @@ static void init_path(const Vector2<float> &cursor_pos, const Vector2<float> &ba
         float px = -uy;
         float py = ux;
 
-        float arc_factor = (cfg_aimbot_arc_strength > 0.0f) ? cfg_aimbot_arc_strength : 0.04f;
+        float arc_factor = (eff_style.arc_strength > 0.0f) ? eff_style.arc_strength : 0.04f;
         float dir_dot = 1.0f;
 
         if (has_prev_tangent)
@@ -962,7 +982,7 @@ static void init_path(const Vector2<float> &cursor_pos, const Vector2<float> &ba
         }
 
         // Anatomical joint-pivot arc: Wrist Aim (tighter bow) vs Arm Aim (wider, straighter elbow sweep)
-        if (travel_pf_dist > 6.0f && cfg_aimbot_arc_strength > 0.001f)
+        if (travel_pf_dist > 6.0f && eff_style.arc_strength > 0.001f)
         {
             const bool is_arm = (cfg_aimbot_pivot_style != 0);
             const Vector2<float> wrist_pivot_pf = is_arm
@@ -1007,9 +1027,10 @@ static void init_path(const Vector2<float> &cursor_pos, const Vector2<float> &ba
         clamp_tangent_length(tangent_m0, max_tangent);
         clamp_tangent_length(tangent_m1, max_tangent);
 
-        // Snap & Bounce micro-overshoot on fast wide flicks (rebounds smoothly toward next circle angle)
-        const float overshoot_cfg = ImClamp(cfg_aimbot_overshoot / 100.0f, 0.0f, 1.0f);
-        const float fast_flick_scale = 1.0f - ImClamp((active_move_duration - 0.22f) / 0.14f, 0.0f, 1.0f);
+        // Snap & Bounce micro-overshoot scaled by actual cursor speed (pf/s) for DT / NoMod parity
+        const float overshoot_cfg = ImClamp(eff_style.overshoot_pct / 100.0f, 0.0f, 1.0f);
+        const float cur_spd_pf = (active_move_duration > 0.02f) ? (travel_pf_dist / active_move_duration) : 0.0f;
+        const float fast_flick_scale = ImClamp((cur_spd_pf - 650.0f) / 700.0f, 0.0f, 1.0f);
         if (!is_spinner_target && overshoot_cfg > 0.01f && fast_flick_scale > 0.05f && travel_pf_dist > 82.0f)
         {
             const float dist_weight = ImClamp((travel_pf_dist - 82.0f) / 210.0f, 0.0f, 1.0f);
@@ -1129,12 +1150,16 @@ static inline void move_mouse_to_target(const Vector2<float> &target, const Vect
     else
     {
         settled_wait_time += frame_dt;
-        if (settled_wait_time > 0.04f)
+        if (settled_wait_time > 0.06f)
         {
             prev_stream_active = false;
             has_stream_knot_pos = false;
         }
-        if (settled_wait_time > 0.08f)
+        // Decay tangent momentum gently instead of snapping it to zero during short NoMod waits
+        const float tang_decay = std::exp(-3.5f * frame_dt);
+        prev_exit_vel_screen = prev_exit_vel_screen * tang_decay;
+        prev_exit_tangent = prev_exit_tangent * tang_decay;
+        if (settled_wait_time > 0.26f)
             has_prev_tangent = false;
 
         Vector2<float> trem_pf = step_pen_tremor_pf(frame_dt, cur_close_flow ? 0.25f : 1.0f);
@@ -1156,6 +1181,7 @@ static void reset_idle_state()
 {
     was_idling = false;
     wander_initialized = false;
+    legacy_idle_bot.reset();
     if (has_idle_anchor)
     {
         const float sp_len = std::sqrt(short_pause_vel.x * short_pause_vel.x + short_pause_vel.y * short_pause_vel.y);
@@ -1167,23 +1193,9 @@ static void reset_idle_state()
         }
     }
     has_idle_anchor = false;
-    idle_preaim_active = false;
     last_idle_step_time = -1.0;
     idle_vel_pf = Vector2<float>(.0f, .0f);
     short_pause_vel = Vector2<float>(.0f, .0f);
-}
-
-// Critically-damped velocity steering in playfield space so state switches never stutter or snap
-static inline void steer_idle_to(const Vector2<float> &desired_pos_pf, const Vector2<float> &desired_vel_pf,
-                                 float pos_gain, float vel_gain, float max_accel, float max_speed, float dt)
-{
-    const Vector2<float> pos_err = desired_pos_pf - idle_pos_pf;
-    const Vector2<float> target_vel = desired_vel_pf + pos_err * pos_gain;
-    Vector2<float> accel = (target_vel - idle_vel_pf) * vel_gain;
-    clamp_tangent_length(accel, max_accel);
-    idle_vel_pf += accel * dt;
-    clamp_tangent_length(idle_vel_pf, max_speed);
-    idle_pos_pf += idle_vel_pf * dt;
 }
 
 // Estimate physical fatigue [0..1] from density and jump speed of up to 14 recent hit objects
@@ -1217,152 +1229,10 @@ static float estimate_recent_fatigue(float rate)
     return ImClamp(0.55f * nps_factor + 0.45f * spd_factor, 0.0f, 1.0f);
 }
 
-static void setup_idle_state(IdleBehaviorState next_state, float rest_ratio, bool is_entry = false)
-{
-    idle_state = next_state;
-    idle_state_elapsed = 0.0f;
-
-    if (next_state == IdleBehaviorState::SmoothFlow)
-    {
-        if (is_entry)
-        {
-            const float dx_c = idle_pos_pf.x - 256.0f;
-            const float dy_c = idle_pos_pf.y - 192.0f;
-            idle_flow_phase = (dx_c * dx_c + dy_c * dy_c > 16.0f) ? atan2f(dy_c, dx_c) : (next_rand_unit() * 6.2831853f);
-            idle_flow_subphase = next_rand_unit() * 6.2831853f;
-            const float vel_sq = idle_vel_pf.x * idle_vel_pf.x + idle_vel_pf.y * idle_vel_pf.y;
-            if (vel_sq > 100.0f)
-            {
-                const float swirl = idle_vel_pf.x * (-sinf(idle_flow_phase)) + idle_vel_pf.y * cosf(idle_flow_phase);
-                idle_flow_dir = (swirl >= 0.0f) ? 1.0f : -1.0f;
-            }
-            else
-            {
-                idle_flow_dir = (next_rand_unit() >= 0.5f) ? 1.0f : -1.0f;
-            }
-            idle_flow_ratio = (next_rand_unit() < 0.45f) ? 2.0f : 1.0f;
-            idle_flow_ratio_target = idle_flow_ratio;
-        }
-        else
-        {
-            // Morph gently between wide oval (1:1) and figure-8 (1:2) without breaking flow
-            idle_flow_ratio_target = (next_rand_unit() < 0.55f) ? 2.0f : 1.0f;
-            if (next_rand_unit() < 0.25f)
-                idle_flow_dir = -idle_flow_dir;
-        }
-        idle_state_duration = 2.0f + next_rand_unit() * 2.2f;
-    }
-    else if (next_state == IdleBehaviorState::RestPause)
-    {
-        // Coast forward gently near current location rather than sprinting across the screen to stop
-        const Vector2<float> coast = idle_pos_pf + idle_vel_pf * 0.24f;
-        idle_anchor_pf.x = ImClamp(0.88f * coast.x + 0.12f * (256.0f + (next_rand_unit() - 0.5f) * 90.0f), 74.0f, 438.0f);
-        idle_anchor_pf.y = ImClamp(0.88f * coast.y + 0.12f * (210.0f + (next_rand_unit() - 0.5f) * 80.0f), 70.0f, 326.0f);
-        idle_state_duration = 1.10f + next_rand_unit() * (1.00f + 1.15f * rest_ratio);
-    }
-    else if (next_state == IdleBehaviorState::GentleDrift)
-    {
-        idle_drift_start_pf = idle_pos_pf;
-        const float ang = next_rand_unit() * 6.2831853f;
-        const float dist = 95.0f + next_rand_unit() * 125.0f;
-        idle_anchor_pf.x = ImClamp(256.0f + (idle_pos_pf.x - 256.0f) * 0.35f + cosf(ang) * dist, 74.0f, 438.0f);
-        idle_anchor_pf.y = ImClamp(192.0f + (idle_pos_pf.y - 192.0f) * 0.35f + sinf(ang) * dist * 0.78f, 68.0f, 324.0f);
-
-        const Vector2<float> mid = (idle_drift_start_pf + idle_anchor_pf) * 0.5f;
-        const Vector2<float> d = idle_anchor_pf - idle_drift_start_pf;
-        const float len = std::sqrt(d.x * d.x + d.y * d.y);
-        if (len > 10.0f)
-        {
-            const float sign = (next_rand_unit() >= 0.5f) ? 1.0f : -1.0f;
-            const float bow = len * (0.14f + 0.16f * next_rand_unit()) * sign;
-            idle_drift_ctrl_pf.x = ImClamp(mid.x + (-d.y / len) * bow, 56.0f, 456.0f);
-            idle_drift_ctrl_pf.y = ImClamp(mid.y + (d.x / len) * bow, 48.0f, 344.0f);
-        }
-        else
-        {
-            idle_drift_ctrl_pf = mid;
-        }
-        idle_state_duration = 1.15f + next_rand_unit() * 1.10f;
-    }
-    else if (next_state == IdleBehaviorState::WristFidget)
-    {
-        idle_anchor_pf.x = ImClamp(idle_pos_pf.x + idle_vel_pf.x * 0.08f, 74.0f, 438.0f);
-        idle_anchor_pf.y = ImClamp(idle_pos_pf.y + idle_vel_pf.y * 0.08f, 68.0f, 326.0f);
-        idle_fidget_freq = 9.5f + next_rand_unit() * 4.0f;
-        idle_fidget_angle = next_rand_unit() * 6.2831853f;
-        idle_state_duration = 0.55f + next_rand_unit() * 0.45f;
-    }
-}
-
-static void select_next_idle_state(float rest_ratio, bool is_entry, int32_t total_break_ms)
-{
-    const int style = ImClamp(cfg_aimbot_idle_style, 0, 2);
-    if (style == 1) // Always Move (no rest pauses)
-    {
-        if (is_entry)
-        {
-            setup_idle_state(IdleBehaviorState::SmoothFlow, 0.0f, true);
-            return;
-        }
-        const float r = next_rand_unit();
-        if (r < 0.65f)
-            setup_idle_state(IdleBehaviorState::SmoothFlow, 0.0f);
-        else if (r < 0.90f)
-            setup_idle_state(IdleBehaviorState::GentleDrift, 0.0f);
-        else
-            setup_idle_state(IdleBehaviorState::WristFidget, 0.0f);
-        return;
-    }
-
-    const float effective_rest = (style == 2)
-        ? ImClamp(0.45f + 0.50f * rest_ratio + 0.15f * idle_fatigue_score, 0.0f, 0.92f)
-        : ImClamp(rest_ratio * (0.55f + 0.85f * idle_fatigue_score), 0.0f, 0.90f);
-
-    if (is_entry)
-    {
-        // High strain or Mostly Rest style eases smoothly into rest; intro/post-spinner starts moving naturally first
-        if (style == 2 && (total_break_ms >= 2200 || idle_fatigue_score > 0.55f) && next_rand_unit() < effective_rest * 0.70f)
-            setup_idle_state(IdleBehaviorState::RestPause, effective_rest, true);
-        else if ((idle_vel_pf.x * idle_vel_pf.x + idle_vel_pf.y * idle_vel_pf.y) > 400.0f)
-            setup_idle_state((next_rand_unit() < 0.72f) ? IdleBehaviorState::SmoothFlow : IdleBehaviorState::GentleDrift, effective_rest, true);
-        else if (next_rand_unit() < (0.48f + 0.20f * effective_rest))
-            setup_idle_state(IdleBehaviorState::GentleDrift, effective_rest, true);
-        else
-            setup_idle_state(IdleBehaviorState::SmoothFlow, effective_rest, true);
-        return;
-    }
-
-    const float r = next_rand_unit();
-    if (idle_state == IdleBehaviorState::RestPause)
-    {
-        // After resting, wake up cleanly into drift, light fidget, or flow (never double-rest back-to-back)
-        if (r < 0.62f)
-            setup_idle_state(IdleBehaviorState::GentleDrift, effective_rest);
-        else if (r < 0.74f)
-            setup_idle_state(IdleBehaviorState::WristFidget, effective_rest);
-        else
-            setup_idle_state(IdleBehaviorState::SmoothFlow, effective_rest);
-    }
-    else if (idle_state == IdleBehaviorState::WristFidget)
-    {
-        setup_idle_state((r < effective_rest) ? IdleBehaviorState::RestPause : IdleBehaviorState::GentleDrift, effective_rest);
-    }
-    else
-    {
-        if (r < effective_rest)
-            setup_idle_state(IdleBehaviorState::RestPause, effective_rest);
-        else if (r < effective_rest + 0.10f)
-            setup_idle_state(IdleBehaviorState::WristFidget, effective_rest);
-        else if (idle_state == IdleBehaviorState::SmoothFlow && next_rand_unit() < 0.40f)
-            setup_idle_state(IdleBehaviorState::GentleDrift, effective_rest);
-        else
-            setup_idle_state(IdleBehaviorState::SmoothFlow, effective_rest);
-    }
-}
-
 static void update_idle_wander(const Vector2<float> &cursor_pos, const Circle &next_circle, int32_t audio_time,
                                int32_t gap_from_prev_ms, int32_t idle_exit_lead_ms, float rate, double now)
 {
+    (void)gap_from_prev_ms;
     float dt = (last_idle_step_time > 0.0) ? (float)(now - last_idle_step_time) : ImGui::GetIO().DeltaTime;
     last_idle_step_time = now;
     if (dt <= 0.0f) dt = 0.016f;
@@ -1370,6 +1240,8 @@ static void update_idle_wander(const Vector2<float> &cursor_pos, const Circle &n
 
     const float speed = get_wander_speed();
     const float rest_ratio = ImClamp(cfg_aimbot_idle_rest_bias / 100.0f, 0.0f, 1.0f);
+    const int style = ImClamp(cfg_aimbot_idle_style, 0, 3);
+    const bool is_mouse = (cfg_aimbot_device != 0);
 
     if (!wander_initialized)
     {
@@ -1390,110 +1262,25 @@ static void update_idle_wander(const Vector2<float> &cursor_pos, const Circle &n
             clamp_tangent_length(idle_vel_pf, speed * 0.95f);
         }
 
-        idle_fatigue_score = estimate_recent_fatigue(rate);
-        idle_preaim_active = false;
-        select_next_idle_state(rest_ratio, true, gap_from_prev_ms);
+        const float fatigue_in = estimate_recent_fatigue(rate);
+        const uint32_t entropy = (uint32_t)(now * 1000.0) ^ (uint32_t)(audio_time >= 0 ? audio_time : -audio_time);
+        legacy_idle_bot.reset();
+        legacy_idle_bot.seed_entry(idle_pos_pf.x, idle_pos_pf.y, idle_vel_pf.x, idle_vel_pf.y,
+                                   style, speed, rest_ratio, fatigue_in, entropy);
         wander_initialized = true;
     }
 
-    // Gently ease flow toward center in the final ~500 ms without hard-freezing at a static anchor
     const float time_to_exit_ms = (float)((next_circle.start_time - idle_exit_lead_ms) - audio_time) / rate;
+    legacy_idle_bot.step(dt, style, speed, rest_ratio, is_mouse, mouse_drift_pf.x, mouse_drift_pf.y, time_to_exit_ms);
+    idle_pos_pf.x = legacy_idle_bot.pos_x;
+    idle_pos_pf.y = legacy_idle_bot.pos_y;
+    idle_vel_pf.x = legacy_idle_bot.vel_x;
+    idle_vel_pf.y = legacy_idle_bot.vel_y;
 
-    idle_state_elapsed += dt;
-    if (idle_state_elapsed >= idle_state_duration)
-        select_next_idle_state(rest_ratio, false, gap_from_prev_ms);
-
-    if (idle_state == IdleBehaviorState::SmoothFlow)
-    {
-        const float omega = (speed / 135.0f) * (0.76f + 0.24f * sinf(idle_flow_subphase));
-        idle_flow_phase += idle_flow_dir * omega * dt;
-        idle_flow_subphase += dt * 0.65f;
-        idle_flow_ratio += (idle_flow_ratio_target - idle_flow_ratio) * (1.0f - std::exp(-1.5f * dt));
-
-        float cx = 256.0f + 36.0f * sinf(idle_flow_subphase * 0.43f);
-        float cy = 192.0f + 24.0f * cosf(idle_flow_subphase * 0.37f);
-        // Always Move style gently centers orbit near break end without knowing hidden note coordinates
-        if (time_to_exit_ms > 0.0f && time_to_exit_ms < 550.0f)
-        {
-            const float center_pull = (1.0f - time_to_exit_ms / 550.0f) * 0.45f;
-            cx += (256.0f - cx) * center_pull;
-            cy += (192.0f - cy) * center_pull;
-        }
-
-        const float rx = 128.0f + 26.0f * sinf(idle_flow_subphase * 0.29f + 0.7f);
-        const float ry = 88.0f + 20.0f * cosf(idle_flow_subphase * 0.31f + 1.2f);
-        const float th = idle_flow_phase;
-        const float th_y = th * idle_flow_ratio + 0.4f * sinf(idle_flow_subphase * 0.5f);
-
-        const float tilt = 0.28f * sinf(idle_flow_subphase * 0.23f);
-        const float lx = rx * cosf(th);
-        const float ly = ry * sinf(th_y);
-        const float ct = cosf(tilt), st = sinf(tilt);
-        const Vector2<float> target_pf(cx + lx * ct - ly * st, cy + lx * st + ly * ct);
-
-        const float dth = idle_flow_dir * omega;
-        const float dth_y = dth * idle_flow_ratio;
-        const float dlx = -rx * sinf(th) * dth;
-        const float dly = ry * cosf(th_y) * dth_y;
-        const Vector2<float> desired_vel(dlx * ct - dly * st, dlx * st + dly * ct);
-
-        const float blend = smootherstep(idle_state_elapsed / 0.45f);
-        steer_idle_to(target_pf, desired_vel, 1.8f + 2.4f * blend, 6.5f + 2.5f * blend, speed * 4.2f, speed * 1.10f, dt);
-    }
-    else if (idle_state == IdleBehaviorState::RestPause)
-    {
-        const float breath_x = 1.1f * sinf(idle_state_elapsed * 1.7f + 0.4f) + 0.4f * cosf(idle_state_elapsed * 3.1f) + mouse_drift_pf.x * 0.25f;
-        const float breath_y = 1.3f * cosf(idle_state_elapsed * 1.3f + 0.9f) + 0.4f * sinf(idle_state_elapsed * 2.7f) + mouse_drift_pf.y * 0.25f;
-        mouse_drift_pf = mouse_drift_pf * std::exp(-2.8f * dt);
-        const Vector2<float> rest_target(idle_anchor_pf.x + breath_x, idle_anchor_pf.y + breath_y);
-        steer_idle_to(rest_target, Vector2<float>(.0f, .0f), 3.6f, 6.2f, speed * 1.8f, speed * 0.45f, dt);
-    }
-    else if (idle_state == IdleBehaviorState::GentleDrift)
-    {
-        const float T = (idle_state_duration > 0.2f) ? idle_state_duration : 1.0f;
-        const float u = ImClamp(idle_state_elapsed / T, 0.0f, 1.0f);
-        const float s = smootherstep(u);
-        const float a = 1.0f - s;
-        const Vector2<float> target_pf(
-            a * a * idle_drift_start_pf.x + 2.0f * a * s * idle_drift_ctrl_pf.x + s * s * idle_anchor_pf.x,
-            a * a * idle_drift_start_pf.y + 2.0f * a * s * idle_drift_ctrl_pf.y + s * s * idle_anchor_pf.y);
-        const float ds_dt = (30.0f * u * u * (1.0f - u) * (1.0f - u)) / T;
-        const Vector2<float> desired_vel(
-            (2.0f * a * (idle_drift_ctrl_pf.x - idle_drift_start_pf.x) + 2.0f * s * (idle_anchor_pf.x - idle_drift_ctrl_pf.x)) * ds_dt,
-            (2.0f * a * (idle_drift_ctrl_pf.y - idle_drift_start_pf.y) + 2.0f * s * (idle_anchor_pf.y - idle_drift_ctrl_pf.y)) * ds_dt);
-        steer_idle_to(target_pf, desired_vel, 5.5f, 8.5f, speed * 3.2f, speed * 0.60f, dt);
-    }
-    else if (idle_state == IdleBehaviorState::WristFidget)
-    {
-        const float T = (idle_state_duration > 0.2f) ? idle_state_duration : 0.6f;
-        const float u = ImClamp(idle_state_elapsed / T, 0.0f, 1.0f);
-        const float env = sinf(u * 3.14159265f);
-        const float amp = 11.0f * env;
-        const float ca = cosf(idle_fidget_angle), sa = sinf(idle_fidget_angle);
-        const float ph = idle_state_elapsed * idle_fidget_freq;
-        const float wx = amp * sinf(ph);
-        const float wy = amp * 0.45f * sinf(ph * 2.0f + 0.6f);
-        const Vector2<float> target_pf(idle_anchor_pf.x + wx * ca - wy * sa, idle_anchor_pf.y + wx * sa + wy * ca);
-
-        const float dwx = amp * idle_fidget_freq * cosf(ph);
-        const float dwy = amp * 0.90f * idle_fidget_freq * cosf(ph * 2.0f + 0.6f);
-        const Vector2<float> desired_vel(dwx * ca - dwy * sa, dwx * sa + dwy * ca);
-        steer_idle_to(target_pf, desired_vel, 8.5f, 12.0f, speed * 3.8f, speed * 0.72f, dt);
-    }
-    else // PreAimApproach fallback
-    {
-        const float hx = 1.4f * sinf(idle_state_elapsed * 2.8f);
-        const float hy = 1.4f * cosf(idle_state_elapsed * 2.3f);
-        const Vector2<float> target_pf(idle_anchor_pf.x + hx, idle_anchor_pf.y + hy);
-        steer_idle_to(target_pf, Vector2<float>(.0f, .0f), 3.4f, 6.2f, speed * 2.8f, speed * 0.58f, dt);
-    }
-
-    const float idle_trem_amp = (idle_state == IdleBehaviorState::RestPause)
+    const float idle_trem_amp = (legacy_idle_bot.mode == IdleBotMode::OrganicRest)
         ? ((cfg_aimbot_device == 0 && cfg_aimbot_pen_grip != 0) ? 0.75f : 0.40f)
         : 0.28f;
     const Vector2<float> idle_trem = step_pen_tremor_pf(dt, idle_trem_amp);
-    idle_pos_pf.x = ImClamp(idle_pos_pf.x, 36.0f, 476.0f);
-    idle_pos_pf.y = ImClamp(idle_pos_pf.y, 28.0f, 356.0f);
     Vector2<float> screen_pos = playfield_to_screen(idle_pos_pf + idle_trem);
     move_aim_cursor(screen_pos.x, screen_pos.y);
 }
@@ -1617,7 +1404,7 @@ void update_aimbot(Circle &circle, const int32_t audio_time)
         if (dt <= 0.0f || dt > 0.05f) dt = 0.016f;
         idle_anchor_elapsed += dt;
         idle_anchor_pos += short_pause_vel * dt;
-        short_pause_vel = short_pause_vel * std::exp(-12.5f * dt);
+        short_pause_vel = short_pause_vel * std::exp(-4.5f * dt);
         float blend = smootherstep(idle_anchor_elapsed / 0.12f);
         Vector2<float> trem_screen = pf_delta_to_screen(step_pen_tremor_pf(dt, 0.95f));
         move_aim_cursor(idle_anchor_pos.x + trem_screen.x * blend, idle_anchor_pos.y + trem_screen.y * blend);

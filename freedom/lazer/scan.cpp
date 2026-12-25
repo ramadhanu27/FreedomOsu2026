@@ -1,4 +1,5 @@
 #include "lazer/scan.h"
+#include "lazer/features/replay_recorder.h"
 
 #define PATTERN_SCAN(out, signature, start) if (!out) out = pattern::find<signature>({ start, signature.size() })
 
@@ -105,6 +106,7 @@ void init_hooks()
         if (!init_relax(osu_ruleset_dll_base))
             FR_ERROR("Init Relax failed");
         init_aimbot_lazer(osu_ruleset_dll_base);
+        init_replay_recorder_lazer(osu_game_dll_base, osu_ruleset_dll_base);
     }
     else
         FR_ERROR("Failed to patch RVA boundcheck");

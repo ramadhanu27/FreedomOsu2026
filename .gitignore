@@ -18,3 +18,4 @@ config.ini
 imgui.ini
 accounts_history.txt
 logs/
+freedom_replays/

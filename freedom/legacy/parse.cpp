@@ -203,6 +203,10 @@ char *mods_to_string(Mods &mods, char *buffer)
     if      (mods & Mods::Perfect)     apply_mod(cursor, buffer, "PF");
     else if (mods & Mods::SuddenDeath) apply_mod(cursor, buffer, "SD");
     if      (mods & Mods::ScoreV2)     apply_mod(cursor, buffer, "V2");
+    if      (mods & Mods::Relax)       apply_mod(cursor, buffer, "RX");
+    if      (mods & Mods::Relax2)      apply_mod(cursor, buffer, "AP");
+    if      (mods & Mods::Cinema)      apply_mod(cursor, buffer, "CN");
+    else if (mods & Mods::Autoplay)    apply_mod(cursor, buffer, "AT");
     buffer[cursor] = '\0';
     return buffer;
 }

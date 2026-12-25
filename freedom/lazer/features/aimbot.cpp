@@ -2,14 +2,20 @@
 #include "lazer/features/relax.h"
 #include "lazer/features/timewarp.h"
 #include "features/relax_imperfect.h"
+#include "features/idle_bot.h"
+#include "features/replay_motion.h"
+#include "lazer/features/replay_recorder.h"
 #include "memory.h"
 #include "ui/debug_log.h"
 #include "imgui.h"
 
 #include <windows.h>
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <vector>
 
 #define INT32_BYTEA(i) \
     (uint8_t)(((uint32_t)(i) & 0x000000FFu)), \
@@ -56,7 +62,62 @@ alignas(16) static float g_lazer_snap_spinner_vec2[2] = { 0.0f, 0.0f };
 alignas(16) float g_lazer_aim_vec2[2] = { 0.0f, 0.0f };
 volatile bool g_lazer_aim_override = false;
 volatile bool g_lazer_clock_running = true;
+volatile double g_lazer_clock_time_ms = 0.0;
+volatile double g_lazer_clock_rate = 1.0;
 volatile bool g_lazer_resume_overlay_active = false;
+volatile int g_lazer_replay_path_state = 0;
+static volatile uint32_t g_lazer_gameplay_hb = 0;
+static bool g_lazer_gameplay_active_flag = false;
+
+static inline double get_lazer_effective_rate()
+{
+    const double clk_r = g_lazer_clock_rate;
+    if (std::isfinite(clk_r) && clk_r >= 0.25 && clk_r <= 4.0)
+        return clk_r;
+    if (cfg_timewarp_enabled && cfg_timewarp_rate_lazer > 0.05)
+        return cfg_timewarp_rate_lazer;
+    return 1.0;
+}
+
+struct LazerMimicStyle
+{
+    float arc_strength = 0.25f;
+    float overshoot_pct = 60.0f;
+    float pace_mul = 1.0f;
+    float tremor_mul = 1.0f;
+    bool is_mouse = false;
+    bool is_hover = false;
+};
+
+static inline LazerMimicStyle get_lazer_effective_style()
+{
+    LazerMimicStyle st;
+    st.arc_strength = cfg_aimbot_arc_strength;
+    st.overshoot_pct = cfg_aimbot_overshoot;
+    st.is_mouse = (cfg_aimbot_device != 0);
+    st.is_hover = (!st.is_mouse && cfg_aimbot_pen_grip != 0);
+
+    if (!cfg_replay_mimic_style)
+        return st;
+
+    const MotionProfile prof = g_replay_motion.get_active_profile();
+    if (!prof.valid)
+        return st;
+
+    const float b = ImClamp(cfg_replay_mimic_blend / 100.0f, 0.0f, 1.0f);
+    st.arc_strength = st.arc_strength * (1.0f - b) + ImClamp(prof.avg_arc_ratio * 0.45f, 0.04f, 0.28f) * b;
+    st.overshoot_pct = st.overshoot_pct * (1.0f - b) + ImClamp(prof.avg_overshoot_ratio * 100.0f, 0.0f, 100.0f) * b;
+    const float target_pace = ImClamp(520.0f / ImMax(prof.cruise_speed_pf, 180.0f), 0.78f, 1.35f);
+    st.pace_mul = 1.0f * (1.0f - b) + target_pace * b;
+    const float target_trem = ImClamp(prof.micro_shake_rms_pf / 0.35f, 0.55f, 1.40f);
+    st.tremor_mul = 1.0f * (1.0f - b) + target_trem * b;
+    if (b >= 0.50f)
+    {
+        st.is_mouse = (prof.suggested_device != 0);
+        st.is_hover = (!st.is_mouse && prof.suggested_grip != 0);
+    }
+    return st;
+}
 double g_lazer_relax_offset_ms = 0.0;
 float g_lazer_debug_tx = 0.0f;
 float g_lazer_debug_ty = 0.0f;
@@ -164,24 +225,9 @@ static float trem_drv_y = 0.0f;
 static float trem_fast_x = 0.0f;
 static float trem_fast_y = 0.0f;
 
-static int wander_mode = 0; // 0: Flow, 1: Rest, 2: Drift, 3: Fidget
+static IdleBotEngine lazer_idle_bot;
 static bool was_in_lazer_break = false;
 static double last_committed_obj_time = -100.0;
-static float wander_vx = 0.0f;
-static float wander_vy = 0.0f;
-static float wander_ax = 0.0f;
-static float wander_ay = 0.0f;
-static float wander_sx = 0.0f;
-static float wander_sy = 0.0f;
-static float wander_cx = 0.0f;
-static float wander_cy = 0.0f;
-static float wander_phase = 0.0f;
-static float wander_sub = 0.0f;
-static float wander_dir = 1.0f;
-static float wander_ratio = 1.0f;
-static float wander_ratio_tgt = 1.0f;
-static float wander_elapsed = 0.0f;
-static float wander_duration = 1.2f;
 static bool wander_init = false;
 
 static inline float next_rand()
@@ -239,13 +285,14 @@ static inline float tablet_flick_ease(float t, bool keep_motion)
 
 static inline float tablet_adaptive_ease(float raw_t, bool keep_motion, float move_dur_s)
 {
-    const float fast_e = tablet_flick_ease(raw_t, keep_motion);
-    const float glide_blend = ImClamp((move_dur_s - 0.09f) / 0.16f, 0.0f, 1.0f);
+    // Keep the same continuous, velocity-flowing DT feel across all tempos (DT, NoMod, HT)
+    const float fast_e = tablet_flick_ease(raw_t, true);
+    const float glide_blend = ImClamp((move_dur_s - 0.14f) / 0.30f, 0.0f, 1.0f);
     if (glide_blend <= 0.001f)
         return fast_e;
-    const float sm = smootherstep_unit(raw_t);
-    const float smooth_e = keep_motion ? (0.14f * raw_t + 0.86f * sm) : sm;
-    return fast_e + (smooth_e - fast_e) * glide_blend;
+    const float flow_e = 0.44f * raw_t + 0.56f * smoothstep_unit(raw_t);
+    const float target_e = keep_motion ? flow_e : (0.34f * raw_t + 0.66f * smoothstep_unit(raw_t));
+    return fast_e + (target_e - fast_e) * glide_blend;
 }
 
 static inline float eval_human_time_curve(float raw_t, bool keep_motion, float move_dur_s, float skew)
@@ -301,8 +348,10 @@ static inline float get_lazer_glide_fill_ratio()
 
 static void step_lazer_tremor(float dt, float scale, float amp_scale, float &out_x, float &out_y)
 {
-    const bool is_mouse = (cfg_aimbot_device != 0);
-    const bool is_hover = (!is_mouse && cfg_aimbot_pen_grip != 0);
+    const LazerMimicStyle eff = get_lazer_effective_style();
+    const bool is_mouse = eff.is_mouse;
+    const bool is_hover = eff.is_hover;
+    const float eff_amp = amp_scale * eff.tremor_mul;
     const float nerve = get_lazer_nerve_scale();
     const float slow_theta = is_mouse ? 6.0f : (is_hover ? 3.2f : 4.8f);
     const float slow_sigma = is_mouse ? 0.22f : (is_hover ? (1.05f * nerve) : 0.32f);
@@ -324,9 +373,9 @@ static void step_lazer_tremor(float dt, float scale, float amp_scale, float &out
     trem_fast_x = trem_fast_x * e_fast + trem_drv_x * (1.0f - e_fast);
     trem_fast_y = trem_fast_y * e_fast + trem_drv_y * (1.0f - e_fast);
 
-    float tx = (trem_slow_x + trem_fast_x) * amp_scale;
-    float ty = (trem_slow_y + trem_fast_y) * amp_scale;
-    const float max_pf = (is_mouse ? 0.65f : (is_hover ? (2.6f * nerve) : 0.90f)) * ImMax(amp_scale, 0.05f);
+    float tx = (trem_slow_x + trem_fast_x) * eff_amp;
+    float ty = (trem_slow_y + trem_fast_y) * eff_amp;
+    const float max_pf = (is_mouse ? 0.65f : (is_hover ? (2.6f * nerve) : 0.90f)) * ImMax(eff_amp, 0.05f);
     const float len_sq = tx * tx + ty * ty;
     if (len_sq > max_pf * max_pf && len_sq > 1.0e-6f)
     {
@@ -350,6 +399,29 @@ static void move_client_mouse(float cx, float cy)
     g_lazer_debug_move_count++;
 }
 
+static inline void append_fat_hdr(std::vector<uint8_t> &out, uint16_t max_stack, uint32_t code_size, uint32_t local_sig)
+{
+    uint8_t hdr[12] = {
+        0x13, 0x30,
+        (uint8_t)(max_stack & 0xFFu), (uint8_t)((max_stack >> 8) & 0xFFu),
+        INT32_BYTEA(code_size),
+        INT32_BYTEA(local_sig)
+    };
+    out.insert(out.end(), hdr, hdr + 12);
+}
+
+static inline void patch_rel8(std::vector<uint8_t> &buf, size_t op_off, size_t target_off)
+{
+    int rel = (int)target_off - (int)(op_off + 2);
+    buf[op_off + 1] = (uint8_t)(int8_t)rel;
+}
+
+static inline void patch_rel32(std::vector<uint8_t> &buf, size_t op_off, size_t target_off)
+{
+    int32_t rel = (int32_t)target_off - (int32_t)(op_off + 5);
+    memcpy(&buf[op_off + 1], &rel, sizeof(rel));
+}
+
 void init_aimbot_lazer(uintptr_t ruleset_base)
 {
     if (!ruleset_base)
@@ -359,550 +431,519 @@ void init_aimbot_lazer(uintptr_t ruleset_base)
         return;
     }
 
-    // OsuCursorContainer.Update()
-    // Token 0x06000171 in osu.Game.Rulesets.Osu.dll (2026.1117.0-lazer)
-    // Prefix (99 bytes) + Update-thread commit latch (316 bytes) + Original IL (61 bytes) = 476 bytes (0x01DC)
-    uint8_t methodBody[] = {
-        // Fat header: Flags=0x3013, MaxStack=4, CodeSize=476 (0x01DC), LocalSig=0x11000038
-        0x13, 0x30, 0x04, 0x00, 0xDC, 0x01, 0x00, 0x00, 0x38, 0x00, 0x00, 0x11,
+    // Shared Rulesets.Osu metadata tokens (resolved dynamically so osu!lazer updates don't break IL)
+    uint32_t tok_vec2 = find_type_token(ruleset_base, "osuTK", "Vector2");
+    uint32_t tok_quad = find_type_token(ruleset_base, "osu.Framework.Graphics.Primitives", "Quad");
+    uint32_t tok_get_quad = find_memberref_token(ruleset_base, "osu.Framework.Graphics", "Drawable", "get_ScreenSpaceDrawQuad");
+    uint32_t tok_quad_centre = find_memberref_token(ruleset_base, "osu.Framework.Graphics.Primitives", "Quad", "get_Centre");
+    uint32_t tok_get_input_mgr = find_memberref_token(ruleset_base, "osu.Framework.Graphics", "Drawable", "GetContainingInputManager");
+    uint32_t tok_mpai_ctor = find_memberref_token(ruleset_base, "osu.Framework.Input.StateChanges", "MousePositionAbsoluteInput", ".ctor");
+    uint32_t tok_mpai_pos = find_memberref_token(ruleset_base, "osu.Framework.Input.StateChanges", "MousePositionAbsoluteInput", "Position");
+    uint32_t tok_im_cur_state = find_memberref_token(ruleset_base, "osu.Framework.Input", "InputManager", "CurrentState");
+    uint32_t tok_mpai_apply = find_memberref_token(ruleset_base, "osu.Framework.Input.StateChanges", "MousePositionAbsoluteInput", "Apply");
+    uint32_t tok_get_time = find_memberref_token(ruleset_base, "osu.Framework.Graphics.Transforms", "Transformable", "get_Time");
+    uint32_t fld_cur_time = find_memberref_token(ruleset_base, "osu.Framework.Timing", "FrameTimeInfo", "Current");
+    uint32_t tok_start_time = find_memberref_token(ruleset_base, "osu.Game.Rulesets.Objects", "HitObject", "get_StartTime");
+    uint32_t tok_ihas_end_time = find_memberref_token(ruleset_base, "osu.Game.Rulesets.Objects.Types", "IHasDuration", "get_EndTime");
+    uint32_t tok_judged = find_memberref_token(ruleset_base, "osu.Game.Rulesets.Objects.Drawables", "DrawableHitObject", "get_Judged");
+    uint32_t tok_has_result = find_memberref_token(ruleset_base, "osu.Game.Rulesets.Judgements", "JudgementResult", "get_HasResult");
 
-        // Telemetry: g_lazer_cursor_update_count++ (15 bytes)
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_cursor_update_count),
-        0xE0, 0x25, 0x4A, 0x17, 0x58, 0x54,
-
-        // Aimbot cursor override prefix (84 bytes)
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_aim_override),
-        0xE0,
-        0x47,
-        0x2C, 0x47,
-        0x02,
-        0x28, 0x66, 0x04, 0x00, 0x0A,
-        0x2C, 0x3F,
-        0x73, 0x8E, 0x01, 0x00, 0x0A,
-        0x25,
-        0x21, INT64_BYTEA((uintptr_t)g_lazer_aim_vec2),
-        0xE0,
-        0x71, 0x2C, 0x00, 0x00, 0x01,
-        0x7D, 0x91, 0x01, 0x00, 0x0A,
-        0x02,
-        0x28, 0x66, 0x04, 0x00, 0x0A,
-        0x7B, 0x92, 0x01, 0x00, 0x0A,
-        0x02,
-        0x28, 0x66, 0x04, 0x00, 0x0A,
-        0x6F, 0x93, 0x01, 0x00, 0x0A,
-
-        // Telemetry: g_lazer_cursor_apply_count++ (15 bytes)
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_cursor_apply_count),
-        0xE0, 0x25, 0x4A, 0x17, 0x58, 0x54,
-
-        // Update-thread seqlock commit latch (286 bytes): runs after all HitObjects updated for this frame
-        // g_lazer_snap_seq++ (odd = writing)
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_snap_seq),
-        0xE0, 0x25, 0x4A, 0x17, 0x58, 0x54,
-        // g_lazer_snap_has_target = g_lazer_has_target
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_snap_has_target), 0xE0,
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_has_target), 0xE0, 0x47, 0x52,
-        // g_lazer_snap_time_off = g_lazer_best_time_offset
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_snap_time_off), 0xE0,
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_best_time_offset), 0xE0, 0x4F, 0x57,
-        // g_lazer_snap_vec2 = *(Vector2*)g_lazer_vec2_buf
-        0x21, INT64_BYTEA((uintptr_t)g_lazer_snap_vec2), 0xE0,
-        0x21, INT64_BYTEA((uintptr_t)g_lazer_vec2_buf), 0xE0,
-        0x71, 0x2C, 0x00, 0x00, 0x01, 0x81, 0x2C, 0x00, 0x00, 0x01,
-        // g_lazer_snap_quad_buf = *(Quad*)g_lazer_quad_buf (30 bytes)
-        0x21, INT64_BYTEA((uintptr_t)g_lazer_snap_quad_buf), 0xE0,
-        0x21, INT64_BYTEA((uintptr_t)g_lazer_quad_buf), 0xE0,
-        0x71, 0x86, 0x00, 0x00, 0x01, 0x81, 0x86, 0x00, 0x00, 0x01,
-        // g_lazer_snap_has_slider = g_lazer_has_slider
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_snap_has_slider), 0xE0,
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_has_slider), 0xE0, 0x47, 0x52,
-        // g_lazer_snap_slider_vec2 = *(Vector2*)g_lazer_slider_vec2_buf
-        0x21, INT64_BYTEA((uintptr_t)g_lazer_snap_slider_vec2), 0xE0,
-        0x21, INT64_BYTEA((uintptr_t)g_lazer_slider_vec2_buf), 0xE0,
-        0x71, 0x2C, 0x00, 0x00, 0x01, 0x81, 0x2C, 0x00, 0x00, 0x01,
-        // g_lazer_snap_has_spinner = g_lazer_has_spinner
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_snap_has_spinner), 0xE0,
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_has_spinner), 0xE0, 0x47, 0x52,
-        // g_lazer_snap_spinner_time_off = g_lazer_spinner_time_off
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_snap_spinner_time_off), 0xE0,
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_spinner_time_off), 0xE0, 0x4F, 0x57,
-        // g_lazer_snap_spinner_vec2 = *(Vector2*)g_lazer_spinner_vec2_buf
-        0x21, INT64_BYTEA((uintptr_t)g_lazer_snap_spinner_vec2), 0xE0,
-        0x21, INT64_BYTEA((uintptr_t)g_lazer_spinner_vec2_buf), 0xE0,
-        0x71, 0x2C, 0x00, 0x00, 0x01, 0x81, 0x2C, 0x00, 0x00, 0x01,
-        // g_lazer_snap_seq++ (even = committed)
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_snap_seq),
-        0xE0, 0x25, 0x4A, 0x17, 0x58, 0x54,
-        // Clear staging buffers for next Update frame
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_has_target), 0xE0, 0x16, 0x52,
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_has_slider), 0xE0, 0x16, 0x52,
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_has_spinner), 0xE0, 0x16, 0x52,
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_best_time_offset), 0xE0,
-        0x23, 0x00, 0x00, 0x00, 0x00, 0x65, 0xCD, 0xCD, 0xC1, 0x57, // -1e9
-
-        // Original OsuCursorContainer.Update IL (61 bytes)
-        0x02, 0x28, 0x33, 0x02, 0x00, 0x0A, 0x02, 0x7B, 0x82, 0x00, 0x00, 0x04, 0x6F, 0xBF, 0x01, 0x00,
-        0x0A, 0x75, 0x20, 0x00, 0x00, 0x02, 0x0A, 0x06, 0x2C, 0x22, 0x06, 0x02, 0x28, 0x69, 0x01, 0x00,
-        0x06, 0x6F, 0x52, 0x01, 0x00, 0x06, 0x6F, 0x33, 0x01, 0x00, 0x06, 0x06, 0x02, 0x28, 0x69, 0x01,
-        0x00, 0x06, 0x6F, 0x53, 0x01, 0x00, 0x06, 0x6F, 0x35, 0x01, 0x00, 0x06, 0x2A
-    };
-
-    if (!patch_managed_method(ruleset_base, 0x06000171, methodBody, sizeof(methodBody), "aimbot"))
+    // 1. OsuCursorContainer.Update()
+    uint32_t tok_cursor_upd = find_method_token(ruleset_base, "osu.Game.Rulesets.Osu.UI.Cursor", "OsuCursorContainer", "Update", 0);
+    ManagedMethodInfo cursor_mi;
+    if (!tok_cursor_upd || !tok_vec2 || !tok_quad || !tok_get_input_mgr || !tok_mpai_ctor || !tok_mpai_pos || !tok_im_cur_state || !tok_mpai_apply ||
+        !read_managed_method(ruleset_base, tok_cursor_upd, &cursor_mi) || cursor_mi.has_eh || !cursor_mi.code || cursor_mi.code_size == 0)
     {
+        FR_ERROR("aimbot: failed to resolve OsuCursorContainer.Update metadata");
         aimbot_found = false;
         return;
     }
 
-    // OsuInputManager.get_AllowUserCursorMovement() -> Token 0x06000024 in osu.Game.Rulesets.Osu.dll
-    // Blocks OS physical mouse movement from fighting aimbot while g_lazer_aim_override is active
-    uint8_t allowCursorBody[] = {
-        0x5A,                                                       // Tiny header: CodeSize = 22
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_aim_override),        // ldc.i8 &g_lazer_aim_override
-        0xE0,                                                       // conv.u
-        0x47,                                                       // ldind.u1
-        0x2C, 0x02,                                                 // brfalse.s +2
-        0x16,                                                       // ldc.i4.0
-        0x2A,                                                       // ret
-        // Original AllowUserCursorMovement IL (7 bytes)
-        0x02, 0x7B, 0x02, 0x00, 0x00, 0x04, 0x2A
-    };
-    if (!patch_managed_method(ruleset_base, 0x06000024, allowCursorBody, sizeof(allowCursorBody), "aimbot_allow_cursor"))
-        FR_ERROR("aimbot: AllowUserCursorMovement patch failed (non-fatal)");
+    {
+        std::vector<uint8_t> il;
+        il.reserve(460 + cursor_mi.code_size);
 
-    // PassThroughInputManager.syncMousePosition() -> Token 0x06000C88 in osu.Framework.dll
-    // Prevents parent UserInputManager from snapping CurrentState.Mouse.Position back to OS mouse every frame
+        // Telemetry: g_lazer_cursor_update_count++
+        uint8_t hb_upd[] = { 0x21, INT64_BYTEA((uintptr_t)&g_lazer_cursor_update_count), 0xE0, 0x25, 0x4A, 0x17, 0x58, 0x54 };
+        il.insert(il.end(), hb_upd, hb_upd + sizeof(hb_upd));
+
+        // Aimbot cursor override prefix
+        uint8_t ov_chk[] = { 0x21, INT64_BYTEA((uintptr_t)&g_lazer_aim_override), 0xE0, 0x47 };
+        il.insert(il.end(), ov_chk, ov_chk + sizeof(ov_chk));
+        size_t br_ov1 = il.size(); il.push_back(0x2C); il.push_back(0x00);
+
+        uint8_t ov_im[] = { 0x02, 0x28, INT32_BYTEA(tok_get_input_mgr) };
+        il.insert(il.end(), ov_im, ov_im + sizeof(ov_im));
+        size_t br_ov2 = il.size(); il.push_back(0x2C); il.push_back(0x00);
+
+        uint8_t ov_apply[] = {
+            0x73, INT32_BYTEA(tok_mpai_ctor), 0x25,
+            0x21, INT64_BYTEA((uintptr_t)g_lazer_aim_vec2), 0xE0,
+            0x71, INT32_BYTEA(tok_vec2),
+            0x7D, INT32_BYTEA(tok_mpai_pos),
+            0x02, 0x28, INT32_BYTEA(tok_get_input_mgr), 0x7B, INT32_BYTEA(tok_im_cur_state),
+            0x02, 0x28, INT32_BYTEA(tok_get_input_mgr), 0x6F, INT32_BYTEA(tok_mpai_apply),
+            0x21, INT64_BYTEA((uintptr_t)&g_lazer_cursor_apply_count), 0xE0, 0x25, 0x4A, 0x17, 0x58, 0x54
+        };
+        il.insert(il.end(), ov_apply, ov_apply + sizeof(ov_apply));
+
+        size_t commit_off = il.size();
+        patch_rel8(il, br_ov1, commit_off);
+        patch_rel8(il, br_ov2, commit_off);
+
+        // Update-thread seqlock commit latch
+        uint8_t commit[] = {
+            0x21, INT64_BYTEA((uintptr_t)&g_lazer_snap_seq), 0xE0, 0x25, 0x4A, 0x17, 0x58, 0x54,
+            0x21, INT64_BYTEA((uintptr_t)&g_lazer_snap_has_target), 0xE0, 0x21, INT64_BYTEA((uintptr_t)&g_lazer_has_target), 0xE0, 0x47, 0x52,
+            0x21, INT64_BYTEA((uintptr_t)&g_lazer_snap_time_off), 0xE0, 0x21, INT64_BYTEA((uintptr_t)&g_lazer_best_time_offset), 0xE0, 0x4F, 0x57,
+            0x21, INT64_BYTEA((uintptr_t)g_lazer_snap_vec2), 0xE0, 0x21, INT64_BYTEA((uintptr_t)g_lazer_vec2_buf), 0xE0,
+            0x71, INT32_BYTEA(tok_vec2), 0x81, INT32_BYTEA(tok_vec2),
+            0x21, INT64_BYTEA((uintptr_t)g_lazer_snap_quad_buf), 0xE0, 0x21, INT64_BYTEA((uintptr_t)g_lazer_quad_buf), 0xE0,
+            0x71, INT32_BYTEA(tok_quad), 0x81, INT32_BYTEA(tok_quad),
+            0x21, INT64_BYTEA((uintptr_t)&g_lazer_snap_has_slider), 0xE0, 0x21, INT64_BYTEA((uintptr_t)&g_lazer_has_slider), 0xE0, 0x47, 0x52,
+            0x21, INT64_BYTEA((uintptr_t)g_lazer_snap_slider_vec2), 0xE0, 0x21, INT64_BYTEA((uintptr_t)g_lazer_slider_vec2_buf), 0xE0,
+            0x71, INT32_BYTEA(tok_vec2), 0x81, INT32_BYTEA(tok_vec2),
+            0x21, INT64_BYTEA((uintptr_t)&g_lazer_snap_has_spinner), 0xE0, 0x21, INT64_BYTEA((uintptr_t)&g_lazer_has_spinner), 0xE0, 0x47, 0x52,
+            0x21, INT64_BYTEA((uintptr_t)&g_lazer_snap_spinner_time_off), 0xE0, 0x21, INT64_BYTEA((uintptr_t)&g_lazer_spinner_time_off), 0xE0, 0x4F, 0x57,
+            0x21, INT64_BYTEA((uintptr_t)g_lazer_snap_spinner_vec2), 0xE0, 0x21, INT64_BYTEA((uintptr_t)g_lazer_spinner_vec2_buf), 0xE0,
+            0x71, INT32_BYTEA(tok_vec2), 0x81, INT32_BYTEA(tok_vec2),
+            0x21, INT64_BYTEA((uintptr_t)&g_lazer_snap_seq), 0xE0, 0x25, 0x4A, 0x17, 0x58, 0x54,
+            0x21, INT64_BYTEA((uintptr_t)&g_lazer_has_target), 0xE0, 0x16, 0x52,
+            0x21, INT64_BYTEA((uintptr_t)&g_lazer_has_slider), 0xE0, 0x16, 0x52,
+            0x21, INT64_BYTEA((uintptr_t)&g_lazer_has_spinner), 0xE0, 0x16, 0x52,
+            0x21, INT64_BYTEA((uintptr_t)&g_lazer_best_time_offset), 0xE0,
+            0x23, 0x00, 0x00, 0x00, 0x00, 0x65, 0xCD, 0xCD, 0xC1, 0x57 // -1e9
+        };
+        il.insert(il.end(), commit, commit + sizeof(commit));
+        il.insert(il.end(), cursor_mi.code, cursor_mi.code + cursor_mi.code_size);
+
+        std::vector<uint8_t> body;
+        body.reserve(12 + il.size());
+        append_fat_hdr(body, (std::max)(cursor_mi.max_stack, (uint16_t)4), (uint32_t)il.size(), cursor_mi.local_sig);
+        body.insert(body.end(), il.begin(), il.end());
+
+        if (!patch_managed_method(ruleset_base, tok_cursor_upd, body.data(), body.size(), "aimbot"))
+        {
+            aimbot_found = false;
+            return;
+        }
+    }
+
+    // 2. OsuInputManager.get_AllowUserCursorMovement() -> osu.Game.Rulesets.Osu.dll
+    uint32_t tok_allow = find_method_token(ruleset_base, "osu.Game.Rulesets.Osu", "OsuInputManager", "get_AllowUserCursorMovement", 0);
+    ManagedMethodInfo allow_mi;
+    if (tok_allow && read_managed_method(ruleset_base, tok_allow, &allow_mi) && !allow_mi.has_eh && allow_mi.code && allow_mi.code_size > 0)
+    {
+        uint8_t prefix[] = {
+            0x21, INT64_BYTEA((uintptr_t)&g_lazer_aim_override), 0xE0, 0x47,
+            0x2C, 0x02,
+            0x16, 0x2A
+        };
+        uint32_t code_sz = (uint32_t)sizeof(prefix) + allow_mi.code_size;
+        std::vector<uint8_t> body;
+        if (code_sz < 64)
+        {
+            body.push_back((uint8_t)((code_sz << 2) | 0x02u));
+        }
+        else
+        {
+            append_fat_hdr(body, (std::max)(allow_mi.max_stack, (uint16_t)2), code_sz, allow_mi.local_sig);
+        }
+        body.insert(body.end(), prefix, prefix + sizeof(prefix));
+        body.insert(body.end(), allow_mi.code, allow_mi.code + allow_mi.code_size);
+        if (!patch_managed_method(ruleset_base, tok_allow, body.data(), body.size(), "aimbot_allow_cursor"))
+            FR_ERROR("aimbot: AllowUserCursorMovement patch failed (non-fatal)");
+    }
+    else
+    {
+        FR_ERROR("aimbot: AllowUserCursorMovement metadata invalid (non-fatal)");
+    }
+
+    // 3. PassThroughInputManager.syncMousePosition() -> osu.Framework.dll
     uintptr_t framework_base = GetModuleBaseAddress(L"osu.Framework.dll");
     if (framework_base)
     {
-        uint8_t syncMouseBody[] = {
-            // Fat header: Flags=0x3013, MaxStack=3, CodeSize=94 (0x5E), LocalSig=0x1100016A
-            0x13, 0x30, 0x03, 0x00, 0x5E, 0x00, 0x00, 0x00, 0x6A, 0x01, 0x00, 0x11,
-            // Prefix (14 bytes)
-            0x21, INT64_BYTEA((uintptr_t)&g_lazer_aim_override),
-            0xE0,
-            0x47,
-            0x2C, 0x01,                                             // brfalse.s +1
-            0x2A,                                                   // ret
-            // Original syncMousePosition IL (80 bytes)
-            0x02, 0x7B, 0x07, 0x07, 0x00, 0x04, 0x2D, 0x01, 0x2A, 0x02, 0x7B, 0x07, 0x07, 0x00, 0x04, 0x7B,
-            0x3E, 0x05, 0x00, 0x04, 0x7B, 0x6F, 0x07, 0x00, 0x04, 0x6F, 0x05, 0x0D, 0x00, 0x06, 0x0A, 0x06,
-            0x02, 0x7B, 0x3E, 0x05, 0x00, 0x04, 0x7B, 0x6F, 0x07, 0x00, 0x04, 0x6F, 0x05, 0x0D, 0x00, 0x06,
-            0x28, 0xDD, 0x09, 0x00, 0x0A, 0x2C, 0x18, 0x73, 0x45, 0x0D, 0x00, 0x06, 0x25, 0x06, 0x7D, 0x94,
-            0x07, 0x00, 0x04, 0x02, 0x7B, 0x3E, 0x05, 0x00, 0x04, 0x02, 0x6F, 0x44, 0x0D, 0x00, 0x06, 0x2A
-        };
-        if (!patch_managed_method(framework_base, 0x06000C88, syncMouseBody, sizeof(syncMouseBody), "aimbot_sync_mouse"))
-            FR_ERROR("aimbot: syncMousePosition patch failed (non-fatal)");
+        uint32_t tok_sync = find_method_token(framework_base, "osu.Framework.Input", "PassThroughInputManager", "syncMousePosition", 0);
+        ManagedMethodInfo sync_mi;
+        if (tok_sync && read_managed_method(framework_base, tok_sync, &sync_mi) && !sync_mi.has_eh && sync_mi.code && sync_mi.code_size > 0)
+        {
+            uint8_t prefix[] = {
+                0x21, INT64_BYTEA((uintptr_t)&g_lazer_aim_override), 0xE0, 0x47,
+                0x2C, 0x01,
+                0x2A
+            };
+            uint32_t code_sz = (uint32_t)sizeof(prefix) + sync_mi.code_size;
+            std::vector<uint8_t> body;
+            body.reserve(12 + code_sz);
+            append_fat_hdr(body, (std::max)(sync_mi.max_stack, (uint16_t)3), code_sz, sync_mi.local_sig);
+            body.insert(body.end(), prefix, prefix + sizeof(prefix));
+            body.insert(body.end(), sync_mi.code, sync_mi.code + sync_mi.code_size);
+            if (!patch_managed_method(framework_base, tok_sync, body.data(), body.size(), "aimbot_sync_mouse"))
+                FR_ERROR("aimbot: syncMousePosition patch failed (non-fatal)");
+        }
+        else
+        {
+            FR_ERROR("aimbot: syncMousePosition metadata invalid (non-fatal)");
+        }
     }
     else
     {
         FR_ERROR("aimbot: osu.Framework.dll not loaded");
     }
 
-    // DrawableSlider.Update() -> Token 0x06000528 in osu.Game.Rulesets.Osu.dll
-    // Tracks active Slider Ball screen position while sliding (StartTime <= Current <= EndTime && !Judged)
-    uint8_t sliderUpdateBody[] = {
-        // Fat header: Flags=0x3013, MaxStack=4, CodeSize=325 (0x145), LocalSig=0x00000000
-        0x13, 0x30, 0x04, 0x00, 0x45, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        // Prefix (151 bytes)
-        0x21, INT64_BYTEA((uintptr_t)&cfg_aimbot_lock),
-        0xE0, 0x47,
-        0x39, INT32_BYTEA(135),                                     // brfalse skip_prefix
-        0x02, 0x6F, 0xC3, 0x01, 0x00, 0x0A,                         // this.get_Judged()
-        0x3A, INT32_BYTEA(124),                                     // brtrue skip_prefix
-        0x02, 0x28, 0x50, 0x01, 0x00, 0x0A, 0x7B, 0x51, 0x01, 0x00, 0x0A, // Time.Current
-        0x02, 0x28, 0x0E, 0x05, 0x00, 0x06, 0x6F, 0xC6, 0x00, 0x00, 0x0A, // HitObject.get_StartTime()
-        0x32, 100,                                                  // blt.s skip_prefix
-        0x02, 0x28, 0x50, 0x01, 0x00, 0x0A, 0x7B, 0x51, 0x01, 0x00, 0x0A, // Time.Current
-        0x02, 0x28, 0x0E, 0x05, 0x00, 0x06, 0x6F, 0x63, 0x04, 0x00, 0x06, // HitObject.get_EndTime()
-        0x30, 76,                                                   // bgt.s skip_prefix
-        0x02, 0x28, 0x12, 0x05, 0x00, 0x06,                         // this.get_Ball()
-        0x2C, 68,                                                   // brfalse.s skip_prefix
-        0x21, INT64_BYTEA((uintptr_t)g_lazer_slider_quad_buf),
-        0xE0,
-        0x02, 0x28, 0x12, 0x05, 0x00, 0x06,                         // this.get_Ball()
-        0x6F, 0x1A, 0x01, 0x00, 0x0A,                               // get_ScreenSpaceDrawQuad()
-        0x81, 0x86, 0x00, 0x00, 0x01,                               // stobj Quad
-        0x21, INT64_BYTEA((uintptr_t)g_lazer_slider_vec2_buf),
-        0xE0,
-        0x21, INT64_BYTEA((uintptr_t)g_lazer_slider_quad_buf),
-        0xE0,
-        0x28, 0x5A, 0x01, 0x00, 0x0A,                               // Quad.get_Centre()
-        0x81, 0x2C, 0x00, 0x00, 0x01,                               // stobj Vector2
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_has_slider),
-        0xE0, 0x17, 0x52,                                           // g_lazer_has_slider = 1
-        // Original DrawableSlider.Update IL (174 bytes)
-        0x02, 0x28, 0x9C, 0x04, 0x00, 0x0A, 0x02, 0x7B, 0xFC, 0x01, 0x00, 0x04, 0x02, 0x7B, 0xF5, 0x01,
-        0x00, 0x04, 0x6F, 0xC9, 0x05, 0x00, 0x06, 0x6F, 0xA4, 0x02, 0x00, 0x0A, 0x02, 0x7B, 0xFA, 0x01,
-        0x00, 0x04, 0x39, 0x86, 0x00, 0x00, 0x00, 0x02, 0x7B, 0xFC, 0x01, 0x00, 0x04, 0x6F, 0x40, 0x01,
-        0x00, 0x0A, 0x2C, 0x54, 0x02, 0x28, 0x50, 0x01, 0x00, 0x0A, 0x7B, 0x51, 0x01, 0x00, 0x0A, 0x02,
-        0x28, 0x0E, 0x05, 0x00, 0x06, 0x6F, 0xC6, 0x00, 0x00, 0x0A, 0x37, 0x3C, 0x02, 0x7B, 0xFA, 0x01,
-        0x00, 0x04, 0x6F, 0x9D, 0x04, 0x00, 0x0A, 0x2D, 0x0B, 0x02, 0x7B, 0xFA, 0x01, 0x00, 0x04, 0x6F,
-        0x9E, 0x04, 0x00, 0x0A, 0x02, 0x7B, 0xFA, 0x01, 0x00, 0x04, 0x6F, 0x9F, 0x04, 0x00, 0x0A, 0x02,
-        0x02, 0x02, 0x28, 0x12, 0x05, 0x00, 0x06, 0x28, 0xF8, 0x04, 0x00, 0x06, 0x6C, 0x28, 0xA0, 0x04,
-        0x00, 0x0A, 0x6F, 0x4B, 0x03, 0x00, 0x0A, 0x2A, 0x02, 0x7B, 0xFA, 0x01, 0x00, 0x04, 0x6F, 0xA1,
-        0x04, 0x00, 0x0A, 0x2D, 0x0D, 0x02, 0x7B, 0xFA, 0x01, 0x00, 0x04, 0x6F, 0x9D, 0x04, 0x00, 0x0A,
-        0x2C, 0x0B, 0x02, 0x7B, 0xFA, 0x01, 0x00, 0x04, 0x6F, 0x8F, 0x04, 0x00, 0x0A, 0x2A
-    };
-    if (!patch_managed_method(ruleset_base, 0x06000528, sliderUpdateBody, sizeof(sliderUpdateBody), "aimbot_slider"))
-        FR_ERROR("aimbot: DrawableSlider.Update patch failed (non-fatal)");
+    // 4. DrawableSlider.Update() -> osu.Game.Rulesets.Osu.dll
+    uint32_t tok_sl_upd = find_method_token(ruleset_base, "osu.Game.Rulesets.Osu.Objects.Drawables", "DrawableSlider", "Update", 0);
+    uint32_t tok_sl_hitobj = find_method_token(ruleset_base, "osu.Game.Rulesets.Osu.Objects.Drawables", "DrawableSlider", "get_HitObject", 0);
+    uint32_t tok_sl_ball = find_method_token(ruleset_base, "osu.Game.Rulesets.Osu.Objects.Drawables", "DrawableSlider", "get_Ball", 0);
+    uint32_t tok_sl_end = find_method_token(ruleset_base, "osu.Game.Rulesets.Osu.Objects", "Slider", "get_EndTime", 0);
+    if (!tok_sl_end) tok_sl_end = tok_ihas_end_time;
+    ManagedMethodInfo sl_mi;
+    if (tok_sl_upd && tok_judged && tok_get_time && fld_cur_time && tok_sl_hitobj && tok_start_time && tok_sl_end && tok_sl_ball && tok_get_quad && tok_quad && tok_quad_centre && tok_vec2 &&
+        read_managed_method(ruleset_base, tok_sl_upd, &sl_mi) && !sl_mi.has_eh && sl_mi.code && sl_mi.code_size > 0)
+    {
+        std::vector<uint8_t> il;
+        il.reserve(200 + sl_mi.code_size);
 
-    // DrawableSpinner.UpdateAfterChildren() -> Token 0x060005AA in osu.Game.Rulesets.Osu.dll
-    // Captures active or approaching Spinner center & time offset (StartTime - 1200ms .. EndTime, !Result.HasResult)
-    uint8_t spinnerUpdateBody[] = {
-        // Fat header: Flags=0x3013, MaxStack=4, CodeSize=320 (0x140), LocalSig=0x00000000
-        0x13, 0x30, 0x04, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        // Prefix (203 bytes)
-        0x21, INT64_BYTEA((uintptr_t)&cfg_aimbot_lock),
-        0xE0, 0x47,
-        0x39, INT32_BYTEA(187),                                     // brfalse skip_prefix
-        0x21, INT64_BYTEA((uintptr_t)&cfg_spins_per_minute),
-        0xE0, 0x4A,
-        0x39, INT32_BYTEA(171),                                     // brfalse skip_prefix
-        0x02, 0x28, 0x8F, 0x05, 0x00, 0x06, 0x6F, 0xCD, 0x04, 0x00, 0x0A, // this.get_Result().get_HasResult()
-        0x3A, INT32_BYTEA(155),                                     // brtrue skip_prefix
-        0x02, 0x28, 0x50, 0x01, 0x00, 0x0A, 0x7B, 0x51, 0x01, 0x00, 0x0A, // Time.Current
-        0x02, 0x28, 0x8E, 0x05, 0x00, 0x06, 0x6F, 0xC6, 0x00, 0x00, 0x0A, // HitObject.get_StartTime()
-        0x23, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x92, 0x40,       // 1200.0
-        0x59,                                                       // StartTime - 1200.0
-        0x32, 121,                                                  // blt.s skip_prefix
-        0x02, 0x28, 0x50, 0x01, 0x00, 0x0A, 0x7B, 0x51, 0x01, 0x00, 0x0A, // Time.Current
-        0x02, 0x28, 0x8E, 0x05, 0x00, 0x06, 0x6F, 0xA7, 0x04, 0x00, 0x06, // HitObject.get_EndTime()
-        0x30, 97,                                                   // bgt.s skip_prefix
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_spinner_time_off),
-        0xE0,
-        0x02, 0x28, 0x50, 0x01, 0x00, 0x0A, 0x7B, 0x51, 0x01, 0x00, 0x0A, // Time.Current
-        0x02, 0x28, 0x8E, 0x05, 0x00, 0x06, 0x6F, 0xC6, 0x00, 0x00, 0x0A, // HitObject.get_StartTime()
-        0x59, 0x57,                                                 // g_lazer_spinner_time_off = Current - StartTime
-        0x21, INT64_BYTEA((uintptr_t)g_lazer_spinner_quad_buf),
-        0xE0,
-        0x02, 0x6F, 0x1A, 0x01, 0x00, 0x0A,                         // this.get_ScreenSpaceDrawQuad()
-        0x81, 0x86, 0x00, 0x00, 0x01,                               // stobj Quad
-        0x21, INT64_BYTEA((uintptr_t)g_lazer_spinner_vec2_buf),
-        0xE0,
-        0x21, INT64_BYTEA((uintptr_t)g_lazer_spinner_quad_buf),
-        0xE0,
-        0x28, 0x5A, 0x01, 0x00, 0x0A,                               // Quad.get_Centre()
-        0x81, 0x2C, 0x00, 0x00, 0x01,                               // stobj Vector2
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_has_spinner),
-        0xE0, 0x17, 0x52,                                           // g_lazer_has_spinner = 1
-        // Original DrawableSpinner.UpdateAfterChildren IL (117 bytes)
-        0x02, 0x28, 0xA2, 0x04, 0x00, 0x0A, 0x02, 0x28, 0x8F, 0x05, 0x00, 0x06, 0x7C, 0x8F, 0x02, 0x00,
-        0x04, 0x28, 0x8E, 0x02, 0x00, 0x0A, 0x2D, 0x28, 0x02, 0x28, 0x92, 0x05, 0x00, 0x06, 0x6F, 0x45,
-        0x03, 0x00, 0x06, 0x2C, 0x1B, 0x02, 0x28, 0x8F, 0x05, 0x00, 0x06, 0x02, 0x28, 0x50, 0x01, 0x00,
-        0x0A, 0x7B, 0x51, 0x01, 0x00, 0x0A, 0x73, 0x8F, 0x02, 0x00, 0x0A, 0x7D, 0x8F, 0x02, 0x00, 0x04,
-        0x02, 0x28, 0x50, 0x01, 0x00, 0x0A, 0x7B, 0x51, 0x01, 0x00, 0x0A, 0x02, 0x28, 0x8E, 0x05, 0x00,
-        0x06, 0x6F, 0xA7, 0x04, 0x00, 0x06, 0x35, 0x16, 0x02, 0x7B, 0x0E, 0x02, 0x00, 0x04, 0x02, 0x28,
-        0x8F, 0x05, 0x00, 0x06, 0x6F, 0x89, 0x07, 0x00, 0x06, 0x6F, 0x55, 0x03, 0x00, 0x06, 0x02, 0x28,
-        0xAB, 0x05, 0x00, 0x06, 0x2A
-    };
-    if (!patch_managed_method(ruleset_base, 0x060005AA, spinnerUpdateBody, sizeof(spinnerUpdateBody), "aimbot_spinner"))
-        FR_ERROR("aimbot: DrawableSpinner.UpdateAfterChildren patch failed (non-fatal)");
+        uint8_t s1[] = { 0x21, INT64_BYTEA((uintptr_t)&cfg_aimbot_lock), 0xE0, 0x47 };
+        il.insert(il.end(), s1, s1 + sizeof(s1));
+        size_t br1 = il.size(); il.push_back(0x39); il.insert(il.end(), 4, 0x00);
 
-    // OsuResumeOverlay.PopIn() -> Token 0x060000B5 in osu.Game.Rulesets.Osu.dll
-    // Sets g_lazer_resume_overlay_active = 1 while "Click the orange cursor to resume" is shown
-    uint8_t resumePopInBody[] = {
-        // Fat header: Flags=0x3013, MaxStack=4, CodeSize=182 (0xB6), LocalSig=0x11000020
-        0x13, 0x30, 0x04, 0x00, 0xB6, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x11,
-        // Prefix (12 bytes): g_lazer_resume_overlay_active = 1
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_resume_overlay_active),
-        0xE0, 0x17, 0x52,
-        // Original OsuResumeOverlay.PopIn IL (170 bytes)
-        0x02, 0x28, 0x57, 0x01, 0x00, 0x0A, 0x7B, 0x58, 0x01, 0x00, 0x0A, 0x2C, 0x2F, 0x02, 0x28, 0xB2,
-        0x00, 0x00, 0x06, 0x25, 0x2D, 0x04, 0x26, 0x16, 0x2B, 0x20, 0x02, 0x28, 0x57, 0x01, 0x00, 0x0A,
-        0x6F, 0x59, 0x01, 0x00, 0x0A, 0x6F, 0x1A, 0x01, 0x00, 0x0A, 0x0A, 0x12, 0x00, 0x28, 0x5A, 0x01,
-        0x00, 0x0A, 0x6F, 0x5B, 0x01, 0x00, 0x0A, 0x16, 0xFE, 0x01, 0x2C, 0x07, 0x02, 0x28, 0x5C, 0x01,
-        0x00, 0x0A, 0x2A, 0x02, 0x28, 0x5D, 0x01, 0x00, 0x0A, 0x02, 0x28, 0x57, 0x01, 0x00, 0x0A, 0x6F,
-        0x59, 0x01, 0x00, 0x0A, 0x6F, 0x5E, 0x01, 0x00, 0x0A, 0x02, 0x7B, 0x3C, 0x00, 0x00, 0x04, 0x02,
-        0x02, 0x28, 0x57, 0x01, 0x00, 0x0A, 0x6F, 0x59, 0x01, 0x00, 0x0A, 0x6F, 0x1A, 0x01, 0x00, 0x0A,
-        0x0A, 0x12, 0x00, 0x28, 0x5A, 0x01, 0x00, 0x0A, 0x28, 0x5F, 0x01, 0x00, 0x0A, 0x6F, 0x60, 0x01,
-        0x00, 0x0A, 0x02, 0x7B, 0x3D, 0x00, 0x00, 0x04, 0x6F, 0xEE, 0x0B, 0x00, 0x06, 0x02, 0x7B, 0x3E,
-        0x00, 0x00, 0x04, 0x2D, 0x14, 0x02, 0x02, 0x73, 0x6C, 0x01, 0x00, 0x06, 0x25, 0x0B, 0x7D, 0x3E,
-        0x00, 0x00, 0x04, 0x07, 0x6F, 0x7C, 0x00, 0x00, 0x0A, 0x2A
-    };
-    if (!patch_managed_method(ruleset_base, 0x060000B5, resumePopInBody, sizeof(resumePopInBody), "aimbot_resume_popin"))
-        FR_ERROR("aimbot: OsuResumeOverlay.PopIn patch failed (non-fatal)");
+        uint8_t s2[] = { 0x02, 0x6F, INT32_BYTEA(tok_judged) };
+        il.insert(il.end(), s2, s2 + sizeof(s2));
+        size_t br2 = il.size(); il.push_back(0x3A); il.insert(il.end(), 4, 0x00);
 
-    // OsuResumeOverlay.PopOut() -> Token 0x060000B6 in osu.Game.Rulesets.Osu.dll
-    // Clears g_lazer_resume_overlay_active = 0 when gameplay resumes
-    uint8_t resumePopOutBody[] = {
-        // Fat header: Flags=0x3013, MaxStack=4, CodeSize=65 (0x41), LocalSig=0x00000000
-        0x13, 0x30, 0x04, 0x00, 0x41, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        // Prefix (12 bytes): g_lazer_resume_overlay_active = 0
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_resume_overlay_active),
-        0xE0, 0x16, 0x52,
-        // Original OsuResumeOverlay.PopOut IL (53 bytes)
-        0x02, 0x28, 0x61, 0x01, 0x00, 0x0A, 0x02, 0x7B, 0x3E, 0x00, 0x00, 0x04, 0x25, 0x2D, 0x03, 0x26,
-        0x2B, 0x06, 0x16, 0x28, 0x62, 0x01, 0x00, 0x0A, 0x02, 0x14, 0x7D, 0x3E, 0x00, 0x00, 0x04, 0x02,
-        0x28, 0x57, 0x01, 0x00, 0x0A, 0x25, 0x2D, 0x02, 0x26, 0x2A, 0x28, 0x59, 0x01, 0x00, 0x0A, 0x6F,
-        0x63, 0x01, 0x00, 0x0A, 0x2A
-    };
-    if (!patch_managed_method(ruleset_base, 0x060000B6, resumePopOutBody, sizeof(resumePopOutBody), "aimbot_resume_popout"))
-        FR_ERROR("aimbot: OsuResumeOverlay.PopOut patch failed (non-fatal)");
+        uint8_t s3[] = {
+            0x02, 0x28, INT32_BYTEA(tok_get_time), 0x7B, INT32_BYTEA(fld_cur_time),
+            0x02, 0x28, INT32_BYTEA(tok_sl_hitobj), 0x6F, INT32_BYTEA(tok_start_time)
+        };
+        il.insert(il.end(), s3, s3 + sizeof(s3));
+        size_t br3 = il.size(); il.push_back(0x32); il.push_back(0x00); // blt.s
 
-    // FramedBeatmapClock.Update() -> Token 0x0600C46C in osu.Game.dll
-    // Tracks real-time gameplay clock running state so Aimbot immediately yields mouse when paused (including breaks/intros)
+        uint8_t s4[] = {
+            0x02, 0x28, INT32_BYTEA(tok_get_time), 0x7B, INT32_BYTEA(fld_cur_time),
+            0x02, 0x28, INT32_BYTEA(tok_sl_hitobj), 0x6F, INT32_BYTEA(tok_sl_end)
+        };
+        il.insert(il.end(), s4, s4 + sizeof(s4));
+        size_t br4 = il.size(); il.push_back(0x30); il.push_back(0x00); // bgt.s
+
+        uint8_t s5[] = { 0x02, 0x28, INT32_BYTEA(tok_sl_ball) };
+        il.insert(il.end(), s5, s5 + sizeof(s5));
+        size_t br5 = il.size(); il.push_back(0x2C); il.push_back(0x00); // brfalse.s
+
+        uint8_t cap[] = {
+            0x21, INT64_BYTEA((uintptr_t)g_lazer_slider_quad_buf), 0xE0,
+            0x02, 0x28, INT32_BYTEA(tok_sl_ball),
+            0x6F, INT32_BYTEA(tok_get_quad), 0x81, INT32_BYTEA(tok_quad),
+            0x21, INT64_BYTEA((uintptr_t)g_lazer_slider_vec2_buf), 0xE0,
+            0x21, INT64_BYTEA((uintptr_t)g_lazer_slider_quad_buf), 0xE0,
+            0x28, INT32_BYTEA(tok_quad_centre), 0x81, INT32_BYTEA(tok_vec2),
+            0x21, INT64_BYTEA((uintptr_t)&g_lazer_has_slider), 0xE0, 0x17, 0x52
+        };
+        il.insert(il.end(), cap, cap + sizeof(cap));
+
+        size_t orig_off = il.size();
+        patch_rel32(il, br1, orig_off);
+        patch_rel32(il, br2, orig_off);
+        patch_rel8(il, br3, orig_off);
+        patch_rel8(il, br4, orig_off);
+        patch_rel8(il, br5, orig_off);
+
+        il.insert(il.end(), sl_mi.code, sl_mi.code + sl_mi.code_size);
+
+        std::vector<uint8_t> body;
+        body.reserve(12 + il.size());
+        append_fat_hdr(body, (std::max)(sl_mi.max_stack, (uint16_t)4), (uint32_t)il.size(), sl_mi.local_sig);
+        body.insert(body.end(), il.begin(), il.end());
+
+        if (!patch_managed_method(ruleset_base, tok_sl_upd, body.data(), body.size(), "aimbot_slider"))
+            FR_ERROR("aimbot: DrawableSlider.Update patch failed (non-fatal)");
+    }
+    else
+    {
+        FR_ERROR("aimbot: DrawableSlider.Update metadata invalid (non-fatal)");
+    }
+
+    // 5. DrawableSpinner.UpdateAfterChildren() -> osu.Game.Rulesets.Osu.dll
+    uint32_t tok_sp_upd = find_method_token(ruleset_base, "osu.Game.Rulesets.Osu.Objects.Drawables", "DrawableSpinner", "UpdateAfterChildren", 0);
+    uint32_t tok_sp_res = find_method_token(ruleset_base, "osu.Game.Rulesets.Osu.Objects.Drawables", "DrawableSpinner", "get_Result", 0);
+    uint32_t tok_sp_hitobj = find_method_token(ruleset_base, "osu.Game.Rulesets.Osu.Objects.Drawables", "DrawableSpinner", "get_HitObject", 0);
+    uint32_t tok_sp_end = find_method_token(ruleset_base, "osu.Game.Rulesets.Osu.Objects", "Spinner", "get_EndTime", 0);
+    if (!tok_sp_end) tok_sp_end = tok_ihas_end_time;
+    ManagedMethodInfo sp_mi;
+    if (tok_sp_upd && tok_sp_res && tok_has_result && tok_get_time && fld_cur_time && tok_sp_hitobj && tok_start_time && tok_sp_end && tok_get_quad && tok_quad && tok_quad_centre && tok_vec2 &&
+        read_managed_method(ruleset_base, tok_sp_upd, &sp_mi) && !sp_mi.has_eh && sp_mi.code && sp_mi.code_size > 0)
+    {
+        std::vector<uint8_t> il;
+        il.reserve(240 + sp_mi.code_size);
+
+        uint8_t s1[] = { 0x21, INT64_BYTEA((uintptr_t)&cfg_aimbot_lock), 0xE0, 0x47 };
+        il.insert(il.end(), s1, s1 + sizeof(s1));
+        size_t br1 = il.size(); il.push_back(0x39); il.insert(il.end(), 4, 0x00);
+
+        uint8_t s2[] = { 0x21, INT64_BYTEA((uintptr_t)&cfg_spins_per_minute), 0xE0, 0x4A };
+        il.insert(il.end(), s2, s2 + sizeof(s2));
+        size_t br2 = il.size(); il.push_back(0x39); il.insert(il.end(), 4, 0x00);
+
+        uint8_t s3[] = { 0x02, 0x28, INT32_BYTEA(tok_sp_res), 0x6F, INT32_BYTEA(tok_has_result) };
+        il.insert(il.end(), s3, s3 + sizeof(s3));
+        size_t br3 = il.size(); il.push_back(0x3A); il.insert(il.end(), 4, 0x00);
+
+        uint8_t s4[] = {
+            0x02, 0x28, INT32_BYTEA(tok_get_time), 0x7B, INT32_BYTEA(fld_cur_time),
+            0x02, 0x28, INT32_BYTEA(tok_sp_hitobj), 0x6F, INT32_BYTEA(tok_start_time),
+            0x23, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x92, 0x40, // 1200.0
+            0x59
+        };
+        il.insert(il.end(), s4, s4 + sizeof(s4));
+        size_t br4 = il.size(); il.push_back(0x32); il.push_back(0x00); // blt.s
+
+        uint8_t s5[] = {
+            0x02, 0x28, INT32_BYTEA(tok_get_time), 0x7B, INT32_BYTEA(fld_cur_time),
+            0x02, 0x28, INT32_BYTEA(tok_sp_hitobj), 0x6F, INT32_BYTEA(tok_sp_end)
+        };
+        il.insert(il.end(), s5, s5 + sizeof(s5));
+        size_t br5 = il.size(); il.push_back(0x30); il.push_back(0x00); // bgt.s
+
+        uint8_t cap[] = {
+            0x21, INT64_BYTEA((uintptr_t)&g_lazer_spinner_time_off), 0xE0,
+            0x02, 0x28, INT32_BYTEA(tok_get_time), 0x7B, INT32_BYTEA(fld_cur_time),
+            0x02, 0x28, INT32_BYTEA(tok_sp_hitobj), 0x6F, INT32_BYTEA(tok_start_time),
+            0x59, 0x57,
+            0x21, INT64_BYTEA((uintptr_t)g_lazer_spinner_quad_buf), 0xE0,
+            0x02, 0x6F, INT32_BYTEA(tok_get_quad), 0x81, INT32_BYTEA(tok_quad),
+            0x21, INT64_BYTEA((uintptr_t)g_lazer_spinner_vec2_buf), 0xE0,
+            0x21, INT64_BYTEA((uintptr_t)g_lazer_spinner_quad_buf), 0xE0,
+            0x28, INT32_BYTEA(tok_quad_centre), 0x81, INT32_BYTEA(tok_vec2),
+            0x21, INT64_BYTEA((uintptr_t)&g_lazer_has_spinner), 0xE0, 0x17, 0x52
+        };
+        il.insert(il.end(), cap, cap + sizeof(cap));
+
+        size_t orig_off = il.size();
+        patch_rel32(il, br1, orig_off);
+        patch_rel32(il, br2, orig_off);
+        patch_rel32(il, br3, orig_off);
+        patch_rel8(il, br4, orig_off);
+        patch_rel8(il, br5, orig_off);
+
+        il.insert(il.end(), sp_mi.code, sp_mi.code + sp_mi.code_size);
+
+        std::vector<uint8_t> body;
+        body.reserve(12 + il.size());
+        append_fat_hdr(body, (std::max)(sp_mi.max_stack, (uint16_t)4), (uint32_t)il.size(), sp_mi.local_sig);
+        body.insert(body.end(), il.begin(), il.end());
+
+        if (!patch_managed_method(ruleset_base, tok_sp_upd, body.data(), body.size(), "aimbot_spinner"))
+            FR_ERROR("aimbot: DrawableSpinner.UpdateAfterChildren patch failed (non-fatal)");
+    }
+    else
+    {
+        FR_ERROR("aimbot: DrawableSpinner.UpdateAfterChildren metadata invalid (non-fatal)");
+    }
+
+    // 6. OsuResumeOverlay.PopIn() -> osu.Game.Rulesets.Osu.dll
+    uint32_t tok_popin = find_method_token(ruleset_base, "osu.Game.Rulesets.Osu.UI", "OsuResumeOverlay", "PopIn", 0);
+    ManagedMethodInfo pi_mi;
+    if (tok_popin && read_managed_method(ruleset_base, tok_popin, &pi_mi) && !pi_mi.has_eh && pi_mi.code && pi_mi.code_size > 0)
+    {
+        uint8_t prefix[] = { 0x21, INT64_BYTEA((uintptr_t)&g_lazer_resume_overlay_active), 0xE0, 0x17, 0x52 };
+        uint32_t code_sz = (uint32_t)sizeof(prefix) + pi_mi.code_size;
+        std::vector<uint8_t> body;
+        body.reserve(12 + code_sz);
+        append_fat_hdr(body, (std::max)(pi_mi.max_stack, (uint16_t)4), code_sz, pi_mi.local_sig);
+        body.insert(body.end(), prefix, prefix + sizeof(prefix));
+        body.insert(body.end(), pi_mi.code, pi_mi.code + pi_mi.code_size);
+        if (!patch_managed_method(ruleset_base, tok_popin, body.data(), body.size(), "aimbot_resume_popin"))
+            FR_ERROR("aimbot: OsuResumeOverlay.PopIn patch failed (non-fatal)");
+    }
+    else
+    {
+        FR_ERROR("aimbot: OsuResumeOverlay.PopIn metadata invalid (non-fatal)");
+    }
+
+    // 7. OsuResumeOverlay.PopOut() -> osu.Game.Rulesets.Osu.dll
+    uint32_t tok_popout = find_method_token(ruleset_base, "osu.Game.Rulesets.Osu.UI", "OsuResumeOverlay", "PopOut", 0);
+    ManagedMethodInfo po_mi;
+    if (tok_popout && read_managed_method(ruleset_base, tok_popout, &po_mi) && !po_mi.has_eh && po_mi.code && po_mi.code_size > 0)
+    {
+        uint8_t prefix[] = { 0x21, INT64_BYTEA((uintptr_t)&g_lazer_resume_overlay_active), 0xE0, 0x16, 0x52 };
+        uint32_t code_sz = (uint32_t)sizeof(prefix) + po_mi.code_size;
+        std::vector<uint8_t> body;
+        body.reserve(12 + code_sz);
+        append_fat_hdr(body, (std::max)(po_mi.max_stack, (uint16_t)4), code_sz, po_mi.local_sig);
+        body.insert(body.end(), prefix, prefix + sizeof(prefix));
+        body.insert(body.end(), po_mi.code, po_mi.code + po_mi.code_size);
+        if (!patch_managed_method(ruleset_base, tok_popout, body.data(), body.size(), "aimbot_resume_popout"))
+            FR_ERROR("aimbot: OsuResumeOverlay.PopOut patch failed (non-fatal)");
+    }
+    else
+    {
+        FR_ERROR("aimbot: OsuResumeOverlay.PopOut metadata invalid (non-fatal)");
+    }
+
+    // MasterGameplayClockContainer.Update() -> osu.Game.dll
+    // Captures gameplay-only g_lazer_clock_running & g_lazer_clock_time_ms without OsuGameBase menu clock interference
     uintptr_t game_base = GetModuleBaseAddress(L"osu.Game.dll");
     if (game_base)
     {
-        uint8_t clockUpdateBody[] = {
-            // Fat header: Flags=0x3013, MaxStack=3, CodeSize=90 (0x5A), LocalSig=0x00000000
-            0x13, 0x30, 0x03, 0x00, 0x5A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            // Prefix (22 bytes): g_lazer_clock_running = this.finalClockSource.get_IsRunning()
-            0x21, INT64_BYTEA((uintptr_t)&g_lazer_clock_running),
-            0xE0,
-            0x02,
-            0x7B, 0x42, 0x5E, 0x00, 0x04,                           // ldfld finalClockSource
-            0x6F, 0x2D, 0x10, 0x00, 0x0A,                           // callvirt IClock.get_IsRunning
-            0x52,                                                   // stind.i1
-            // Original FramedBeatmapClock.Update IL (68 bytes)
-            0x02, 0x28, 0xE4, 0x04, 0x00, 0x0A, 0x02, 0x7B, 0x42, 0x5E, 0x00, 0x04, 0x6F, 0xCF, 0x41, 0x00,
-            0x0A, 0x02, 0x6F, 0x45, 0x02, 0x00, 0x0A, 0x6F, 0x22, 0x09, 0x00, 0x0A, 0x23, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x2E, 0x1C, 0x02, 0x02, 0x6F, 0x45, 0x02, 0x00, 0x0A, 0x6F, 0x22,
-            0x09, 0x00, 0x0A, 0x23, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFE, 0x04, 0x28, 0x68,
-            0xC4, 0x00, 0x06, 0x2A
-        };
-        if (!patch_managed_method(game_base, 0x0600C46C, clockUpdateBody, sizeof(clockUpdateBody), "aimbot_clock_running"))
-            FR_ERROR("aimbot: FramedBeatmapClock.Update patch failed (non-fatal)");
+        bool patched_master_clk = false;
+        uint32_t mgcc_upd_tok = find_method_token(game_base, "osu.Game.Screens.Play", "MasterGameplayClockContainer", "Update", 0);
+        uint32_t gcc_time_tok = find_method_token(game_base, "osu.Game.Screens.Play", "GameplayClockContainer", "get_CurrentTime", 0);
+        uint32_t gcc_run_tok  = find_method_token(game_base, "osu.Game.Screens.Play", "GameplayClockContainer", "get_IsRunning", 0);
+        uint32_t gcc_rate_tok = find_method_token(game_base, "osu.Game.Screens.Play", "GameplayClockContainer", "get_Rate", 0);
+        ManagedMethodInfo mgcc_mi;
+        if (mgcc_upd_tok && gcc_time_tok && gcc_run_tok &&
+            read_managed_method(game_base, mgcc_upd_tok, &mgcc_mi) &&
+            !mgcc_mi.has_eh && mgcc_mi.code && mgcc_mi.code_size == 13 && mgcc_mi.code[mgcc_mi.code_size - 1] == 0x2A)
+        {
+            const uint32_t orig_body_len = mgcc_mi.code_size - 1;
+            const uint32_t suffix_len = gcc_rate_tok ? 67u : 50u;
+            const uint32_t new_code_size = orig_body_len + suffix_len;
+            const uint16_t new_max_stack = (std::max)(mgcc_mi.max_stack, (uint16_t)4);
+            std::vector<uint8_t> masterClkBody;
+            masterClkBody.reserve(12 + new_code_size);
+            uint8_t hdr[12] = {
+                0x13, 0x30,
+                (uint8_t)(new_max_stack & 0xFFu), (uint8_t)((new_max_stack >> 8) & 0xFFu),
+                INT32_BYTEA(new_code_size),
+                INT32_BYTEA(mgcc_mi.local_sig)
+            };
+            masterClkBody.insert(masterClkBody.end(), hdr, hdr + 12);
+            masterClkBody.insert(masterClkBody.end(), mgcc_mi.code, mgcc_mi.code + orig_body_len);
+            uint8_t suffix_core[49] = {
+                // g_lazer_gameplay_hb++ [15 bytes]
+                0x21, INT64_BYTEA((uintptr_t)&g_lazer_gameplay_hb),
+                0xE0, 0x25, 0x4A, 0x17, 0x58, 0x54,
+                // g_lazer_clock_running = this.get_IsRunning() [17 bytes]
+                0x21, INT64_BYTEA((uintptr_t)&g_lazer_clock_running),
+                0xE0,
+                0x02,
+                0x6F, INT32_BYTEA(gcc_run_tok),
+                0x52,
+                // g_lazer_clock_time_ms = this.get_CurrentTime() [17 bytes]
+                0x21, INT64_BYTEA((uintptr_t)&g_lazer_clock_time_ms),
+                0xE0,
+                0x02,
+                0x6F, INT32_BYTEA(gcc_time_tok),
+                0x57
+            };
+            masterClkBody.insert(masterClkBody.end(), suffix_core, suffix_core + sizeof(suffix_core));
+            if (gcc_rate_tok)
+            {
+                uint8_t suffix_rate[17] = {
+                    // g_lazer_clock_rate = this.get_Rate() [17 bytes]
+                    0x21, INT64_BYTEA((uintptr_t)&g_lazer_clock_rate),
+                    0xE0,
+                    0x02,
+                    0x6F, INT32_BYTEA(gcc_rate_tok),
+                    0x57
+                };
+                masterClkBody.insert(masterClkBody.end(), suffix_rate, suffix_rate + sizeof(suffix_rate));
+            }
+            masterClkBody.push_back(0x2A);
+            patched_master_clk = patch_managed_method(game_base, mgcc_upd_tok, masterClkBody.data(), masterClkBody.size(), "aimbot_master_clock");
+        }
+
+        if (!patched_master_clk)
+        {
+            uint32_t clock_upd_tok = find_method_token(game_base, "osu.Game.Beatmaps", "FramedBeatmapClock", "Update", 0);
+            uint32_t clock_time_tok = find_method_token(game_base, "osu.Game.Beatmaps", "FramedBeatmapClock", "get_CurrentTime", 0);
+            uint32_t final_clk_fld = find_field_token(game_base, "osu.Game.Beatmaps", "FramedBeatmapClock", "finalClockSource");
+            uint32_t get_is_running = find_memberref_token(game_base, "osu.Framework.Timing", "IClock", "get_IsRunning");
+            ManagedMethodInfo clock_mi;
+            if (clock_upd_tok && clock_time_tok && final_clk_fld && get_is_running &&
+                read_managed_method(game_base, clock_upd_tok, &clock_mi) &&
+                !clock_mi.has_eh && clock_mi.code && clock_mi.code_size > 0 && clock_mi.code_size <= 512)
+            {
+                const uint32_t prefix_len = 39u;
+                const uint32_t new_code_size = prefix_len + clock_mi.code_size;
+                const uint16_t new_max_stack = (std::max)(clock_mi.max_stack, (uint16_t)3);
+                std::vector<uint8_t> clockUpdateBody;
+                clockUpdateBody.reserve(12 + new_code_size);
+                uint8_t hdr[12] = {
+                    0x13, 0x30,
+                    (uint8_t)(new_max_stack & 0xFFu), (uint8_t)((new_max_stack >> 8) & 0xFFu),
+                    INT32_BYTEA(new_code_size),
+                    INT32_BYTEA(clock_mi.local_sig)
+                };
+                clockUpdateBody.insert(clockUpdateBody.end(), hdr, hdr + 12);
+                uint8_t prefix[39] = {
+                    0x21, INT64_BYTEA((uintptr_t)&g_lazer_clock_running),
+                    0xE0,
+                    0x02,
+                    0x7B, INT32_BYTEA(final_clk_fld),
+                    0x6F, INT32_BYTEA(get_is_running),
+                    0x52,
+                    0x21, INT64_BYTEA((uintptr_t)&g_lazer_clock_time_ms),
+                    0xE0,
+                    0x02,
+                    0x28, INT32_BYTEA(clock_time_tok),
+                    0x57
+                };
+                clockUpdateBody.insert(clockUpdateBody.end(), prefix, prefix + prefix_len);
+                clockUpdateBody.insert(clockUpdateBody.end(), clock_mi.code, clock_mi.code + clock_mi.code_size);
+
+                if (!patch_managed_method(game_base, clock_upd_tok, clockUpdateBody.data(), clockUpdateBody.size(), "aimbot_clock_running"))
+                    FR_ERROR("aimbot: FramedBeatmapClock.Update patch failed (non-fatal)");
+            }
+            else
+            {
+                FR_ERROR("aimbot: clock metadata/IL resolve failed (non-fatal)");
+            }
+        }
     }
 
     aimbot_found = relax_found;
 }
 
-// Spring-damped continuous steering in screen space so break states transition without dead stops
-static void steer_lazer_idle(float des_x, float des_y, float des_vx, float des_vy,
-                             float pos_gain, float vel_gain, float max_accel, float max_speed, float dt)
-{
-    const float tvx = des_vx + (des_x - cur_x) * pos_gain;
-    const float tvy = des_vy + (des_y - cur_y) * pos_gain;
-    float ax = (tvx - wander_vx) * vel_gain;
-    float ay = (tvy - wander_vy) * vel_gain;
-    const float alen = sqrtf(ax * ax + ay * ay);
-    if (alen > max_accel && alen > 1.0e-5f)
-    {
-        ax *= max_accel / alen;
-        ay *= max_accel / alen;
-    }
-    wander_vx += ax * dt;
-    wander_vy += ay * dt;
-    const float vlen = sqrtf(wander_vx * wander_vx + wander_vy * wander_vy);
-    if (vlen > max_speed && vlen > 1.0e-5f)
-    {
-        wander_vx *= max_speed / vlen;
-        wander_vy *= max_speed / vlen;
-    }
-    cur_x += wander_vx * dt;
-    cur_y += wander_vy * dt;
-}
-
-static void pick_lazer_idle_mode(float w, float h, bool is_entry)
-{
-    const int style = ImClamp(cfg_aimbot_idle_style, 0, 2);
-    const float rest_ratio = ImClamp(cfg_aimbot_idle_rest_bias / 100.0f, 0.0f, 1.0f);
-    float eff_rest = 0.0f;
-    if (style == 0) eff_rest = ImClamp(rest_ratio * 0.90f, 0.0f, 0.85f);
-    else if (style == 2) eff_rest = ImClamp(0.45f + 0.48f * rest_ratio, 0.0f, 0.92f);
-
-    wander_elapsed = 0.0f;
-    const float r = next_rand();
-    int next_mode = 0;
-    if (style == 1)
-        next_mode = (r < 0.72f) ? 0 : ((r < 0.92f) ? 2 : 3);
-    else if (is_entry)
-    {
-        if (style == 2 && r < eff_rest)
-            next_mode = 1;
-        else if (has_cur_vel && (wander_vx * wander_vx + wander_vy * wander_vy) > 900.0f)
-            next_mode = (next_rand() < 0.72f) ? 0 : 2;
-        else
-            next_mode = (next_rand() < 0.56f) ? 2 : 0;
-    }
-    else if (wander_mode == 1)
-        next_mode = (r < 0.64f) ? 2 : ((r < 0.76f) ? 3 : 0);
-    else if (r < eff_rest)
-        next_mode = 1;
-    else if (r < eff_rest + 0.10f)
-        next_mode = 3;
-    else
-        next_mode = (next_rand() < 0.56f) ? 0 : 2;
-
-    wander_mode = next_mode;
-    if (wander_mode == 0)
-    {
-        if (is_entry)
-        {
-            const float dx = cur_x - w * 0.5f;
-            const float dy = cur_y - h * 0.5f;
-            wander_phase = (dx * dx + dy * dy > 100.0f) ? atan2f(dy, dx) : (next_rand() * 6.2831853f);
-            wander_sub = next_rand() * 6.2831853f;
-            const float v_sq = wander_vx * wander_vx + wander_vy * wander_vy;
-            if (v_sq > 400.0f)
-            {
-                const float swirl = wander_vx * (-sinf(wander_phase)) + wander_vy * cosf(wander_phase);
-                wander_dir = (swirl >= 0.0f) ? 1.0f : -1.0f;
-            }
-            else
-            {
-                wander_dir = (next_rand() >= 0.5f) ? 1.0f : -1.0f;
-            }
-            wander_ratio = (next_rand() < 0.45f) ? 2.0f : 1.0f;
-            wander_ratio_tgt = wander_ratio;
-        }
-        else
-        {
-            wander_ratio_tgt = (next_rand() < 0.55f) ? 2.0f : 1.0f;
-            if (next_rand() < 0.25f) wander_dir = -wander_dir;
-        }
-        wander_duration = 1.8f + next_rand() * 1.8f;
-    }
-    else if (wander_mode == 1)
-    {
-        // Coast gently to rest near current area instead of sprinting mid-screen to stop
-        const float coast_x = cur_x + wander_vx * 0.24f;
-        const float coast_y = cur_y + wander_vy * 0.24f;
-        wander_ax = ImClamp(0.88f * coast_x + 0.12f * w * (0.43f + next_rand() * 0.14f), w * 0.14f, w * 0.86f);
-        wander_ay = ImClamp(0.88f * coast_y + 0.12f * h * (0.47f + next_rand() * 0.14f), h * 0.14f, h * 0.86f);
-        wander_duration = 1.05f + next_rand() * (1.0f + eff_rest);
-    }
-    else if (wander_mode == 2)
-    {
-        wander_sx = cur_x;
-        wander_sy = cur_y;
-        wander_ax = w * (0.24f + next_rand() * 0.52f);
-        wander_ay = h * (0.24f + next_rand() * 0.54f);
-        const float mx = (wander_sx + wander_ax) * 0.5f;
-        const float my = (wander_sy + wander_ay) * 0.5f;
-        const float dx = wander_ax - wander_sx;
-        const float dy = wander_ay - wander_sy;
-        const float d = sqrtf(dx * dx + dy * dy);
-        if (d > 10.0f)
-        {
-            const float bow = d * (0.14f + 0.16f * next_rand()) * ((next_rand() >= 0.5f) ? 1.0f : -1.0f);
-            wander_cx = ImClamp(mx + (-dy / d) * bow, w * 0.14f, w * 0.86f);
-            wander_cy = ImClamp(my + (dx / d) * bow, h * 0.14f, h * 0.86f);
-        }
-        else
-        {
-            wander_cx = mx;
-            wander_cy = my;
-        }
-        wander_duration = 0.95f + next_rand() * 0.95f;
-    }
-    else
-    {
-        wander_ax = ImClamp(cur_x + wander_vx * 0.08f, w * 0.18f, w * 0.82f);
-        wander_ay = ImClamp(cur_y + wander_vy * 0.08f, h * 0.20f, h * 0.80f);
-        wander_phase = next_rand() * 6.2831853f;
-        wander_duration = 0.45f + next_rand() * 0.38f;
-    }
-}
-
 static void update_lazer_idle_wander(float w, float h, float dt)
 {
     const float scale = h / 480.0f;
-    const float speed_px = ImClamp(cfg_aimbot_wander_speed, 120.0f, 1200.0f) * scale;
+    if (scale <= 1.0e-5f)
+        return;
+
+    const float pf_origin_x = (w - 512.0f * scale) * 0.5f;
+    const float pf_origin_y = (h - 384.0f * scale) * 0.5f + 8.0f * scale;
+    const float speed_pf = ImClamp(cfg_aimbot_wander_speed, 120.0f, 1200.0f);
+    const float rest_ratio = ImClamp(cfg_aimbot_idle_rest_bias / 100.0f, 0.0f, 1.0f);
+    const int style = ImClamp(cfg_aimbot_idle_style, 0, 3);
+    const bool is_mouse = (cfg_aimbot_device != 0);
 
     if (!wander_init)
     {
+        const float pf_x = ImClamp((cur_x - pf_origin_x) / scale, 24.0f, 488.0f);
+        const float pf_y = ImClamp((cur_y - pf_origin_y) / scale, 20.0f, 364.0f);
+        float vx_pf = 0.0f;
+        float vy_pf = 0.0f;
         if (has_cur_vel)
         {
-            wander_vx = cur_vx * 0.72f;
-            wander_vy = cur_vy * 0.72f;
-            const float vlen = sqrtf(wander_vx * wander_vx + wander_vy * wander_vy);
-            const float max_seed = speed_px * 1.10f;
-            if (vlen > max_seed && vlen > 1.0e-5f)
-            {
-                wander_vx *= max_seed / vlen;
-                wander_vy *= max_seed / vlen;
-            }
+            vx_pf = (cur_vx / scale) * 0.72f;
+            vy_pf = (cur_vy / scale) * 0.72f;
         }
-        else
-        {
-            wander_vx = 0.0f;
-            wander_vy = 0.0f;
-        }
-        pick_lazer_idle_mode(w, h, true);
+        const float fatigue_in = ImClamp(active_play_sec / 65.0f, 0.0f, 1.0f);
+        const uint32_t entropy = (uint32_t)(ImGui::GetTime() * 1000.0) ^ (uint32_t)GetTickCount();
+        lazer_idle_bot.reset();
+        lazer_idle_bot.seed_entry(pf_x, pf_y, vx_pf, vy_pf, style, speed_pf, rest_ratio, fatigue_in, entropy);
         wander_init = true;
     }
 
-    wander_elapsed += dt;
-    if (wander_elapsed >= wander_duration)
-        pick_lazer_idle_mode(w, h, false);
+    float md_pf_x = mouse_drift_x / scale;
+    float md_pf_y = mouse_drift_y / scale;
+    lazer_idle_bot.step(dt, style, speed_pf, rest_ratio, is_mouse, md_pf_x, md_pf_y, 10000.0f);
+    mouse_drift_x = md_pf_x * scale;
+    mouse_drift_y = md_pf_y * scale;
 
-    if (wander_mode == 0)
-    {
-        const float base_spd = ImClamp(cfg_aimbot_wander_speed, 120.0f, 1200.0f);
-        const float omega = (base_spd / 135.0f) * (0.76f + 0.24f * sinf(wander_sub));
-        wander_phase += wander_dir * omega * dt;
-        wander_sub += dt * 0.65f;
-        wander_ratio += (wander_ratio_tgt - wander_ratio) * (1.0f - expf(-1.5f * dt));
-
-        const float cx = w * 0.50f + (w * 0.05f) * sinf(wander_sub * 0.43f);
-        const float cy = h * 0.50f + (h * 0.045f) * cosf(wander_sub * 0.37f);
-        const float rx = w * 0.20f + (w * 0.04f) * sinf(wander_sub * 0.29f + 0.7f);
-        const float ry = h * 0.18f + (h * 0.04f) * cosf(wander_sub * 0.31f + 1.2f);
-        const float th = wander_phase;
-        const float th_y = th * wander_ratio + 0.4f * sinf(wander_sub * 0.5f);
-        const float tilt = 0.28f * sinf(wander_sub * 0.23f);
-        const float ct = cosf(tilt), st = sinf(tilt);
-        const float lx = rx * cosf(th);
-        const float ly = ry * sinf(th_y);
-        const float des_x = cx + lx * ct - ly * st;
-        const float des_y = cy + lx * st + ly * ct;
-
-        const float dth = wander_dir * omega;
-        const float dlx = -rx * sinf(th) * dth;
-        const float dly = ry * cosf(th_y) * dth * wander_ratio;
-        const float dvx = dlx * ct - dly * st;
-        const float dvy = dlx * st + dly * ct;
-        steer_lazer_idle(des_x, des_y, dvx, dvy, 3.6f, 8.2f, speed_px * 4.2f, speed_px * 1.10f, dt);
-    }
-    else if (wander_mode == 1)
-    {
-        const float bx = (1.1f * sinf(wander_elapsed * 1.7f) + 0.4f * cosf(wander_elapsed * 3.1f)) * scale;
-        const float by = (1.3f * cosf(wander_elapsed * 1.3f) + 0.4f * sinf(wander_elapsed * 2.7f)) * scale;
-        steer_lazer_idle(wander_ax + bx + mouse_drift_x * 0.25f, wander_ay + by + mouse_drift_y * 0.25f,
-                         0.0f, 0.0f, 3.6f, 6.2f, speed_px * 1.8f, speed_px * 0.45f, dt);
-        const float drift_decay = expf(-2.8f * dt);
-        mouse_drift_x *= drift_decay;
-        mouse_drift_y *= drift_decay;
-    }
-    else if (wander_mode == 2)
-    {
-        const float T = (wander_duration > 0.2f) ? wander_duration : 1.0f;
-        const float u = ImClamp(wander_elapsed / T, 0.0f, 1.0f);
-        const float u2 = u * u, u3 = u2 * u;
-        const float s = u3 * (u * (u * 6.0f - 15.0f) + 10.0f);
-        const float a = 1.0f - s;
-        const float des_x = a * a * wander_sx + 2.0f * a * s * wander_cx + s * s * wander_ax;
-        const float des_y = a * a * wander_sy + 2.0f * a * s * wander_cy + s * s * wander_ay;
-        const float ds_dt = (30.0f * u2 * (1.0f - u) * (1.0f - u)) / T;
-        const float dvx = (2.0f * a * (wander_cx - wander_sx) + 2.0f * s * (wander_ax - wander_cx)) * ds_dt;
-        const float dvy = (2.0f * a * (wander_cy - wander_sy) + 2.0f * s * (wander_ay - wander_cy)) * ds_dt;
-        steer_lazer_idle(des_x, des_y, dvx, dvy, 5.5f, 8.5f, speed_px * 3.2f, speed_px * 0.60f, dt);
-    }
-    else
-    {
-        const float T = (wander_duration > 0.2f) ? wander_duration : 0.6f;
-        const float u = ImClamp(wander_elapsed / T, 0.0f, 1.0f);
-        const float env = sinf(u * 3.14159265f);
-        const float amp = 11.0f * scale * env;
-        const float ph = wander_elapsed * 10.5f;
-        const float ca = cosf(wander_phase), sa = sinf(wander_phase);
-        const float wx = amp * sinf(ph);
-        const float wy = amp * 0.45f * sinf(ph * 2.0f + 0.6f);
-        const float dwx = amp * 10.5f * cosf(ph);
-        const float dwy = amp * 0.90f * 10.5f * cosf(ph * 2.0f + 0.6f);
-        steer_lazer_idle(wander_ax + wx * ca - wy * sa, wander_ay + wx * sa + wy * ca,
-                         dwx * ca - dwy * sa, dwx * sa + dwy * ca, 8.5f, 12.0f, speed_px * 3.8f, speed_px * 0.72f, dt);
-    }
-
-    const float prev_bx = ImClamp(cur_x, w * 0.08f, w * 0.92f);
-    const float prev_by = ImClamp(cur_y, h * 0.08f, h * 0.92f);
-    cur_vx = wander_vx;
-    cur_vy = wander_vy;
+    const float raw_x = pf_origin_x + lazer_idle_bot.pos_x * scale;
+    const float raw_y = pf_origin_y + lazer_idle_bot.pos_y * scale;
+    const float prev_bx = ImClamp(raw_x, w * 0.06f, w * 0.94f);
+    const float prev_by = ImClamp(raw_y, h * 0.06f, h * 0.94f);
+    cur_vx = lazer_idle_bot.vel_x * scale;
+    cur_vy = lazer_idle_bot.vel_y * scale;
     has_cur_vel = true;
+
     float rtx = 0.0f, rty = 0.0f;
-    const float idle_trem_amp = (wander_mode == 1) ? ((cfg_aimbot_device == 0 && cfg_aimbot_pen_grip != 0) ? 0.75f : 0.40f) : 0.28f;
+    const float idle_trem_amp = (lazer_idle_bot.mode == IdleBotMode::OrganicRest)
+        ? ((cfg_aimbot_device == 0 && cfg_aimbot_pen_grip != 0) ? 0.75f : 0.40f)
+        : 0.28f;
     step_lazer_tremor(dt, scale, idle_trem_amp, rtx, rty);
     move_client_mouse(prev_bx + rtx, prev_by + rty);
     cur_x = prev_bx;
@@ -999,9 +1040,25 @@ static void step_lazer_motion(float dt, float scale)
     move_client_mouse(nx_pos, ny_pos);
 }
 
+bool is_lazer_gameplay_active()
+{
+    return g_lazer_gameplay_active_flag;
+}
+
 void update_aimbot_lazer()
 {
     double now = ImGui::GetTime();
+
+    static uint32_t prev_gp_hb = 0;
+    static double last_gp_hb_time = -100.0;
+    const uint32_t cur_gp_hb = g_lazer_gameplay_hb;
+    if (cur_gp_hb != prev_gp_hb)
+    {
+        prev_gp_hb = cur_gp_hb;
+        last_gp_hb_time = now;
+    }
+    const bool gp_screen_alive = (last_gp_hb_time >= 0.0) && ((now - last_gp_hb_time) <= 0.35);
+    g_lazer_gameplay_active_flag = gp_screen_alive && g_lazer_clock_running && !g_lazer_resume_overlay_active;
 
     static int prev_snap_seq = 0;
     static double last_snap_change_time = -100.0;
@@ -1175,7 +1232,7 @@ void update_aimbot_lazer()
     if (should_roll)
     {
         last_offset_roll = now;
-        const double r_rate = (cfg_timewarp_enabled && cfg_timewarp_rate_lazer > 0.05) ? cfg_timewarp_rate_lazer : 1.0;
+        const double r_rate = get_lazer_effective_rate();
         const float center_off = (float)(cfg_relax_timing_offset * r_rate);
 
         RelaxJudgementRoll jroll = RelaxJudgementRoll::Hit300;
@@ -1227,8 +1284,26 @@ void update_aimbot_lazer()
     if (has_tgt || has_slider || has_spinner)
         last_hitobject_seen_time = now;
 
-    if (!g_lazer_clock_running || g_lazer_resume_overlay_active || clock_paused || !aimbot_found || !cfg_aimbot_lock || !g_hwnd || ImGui::GetIO().WantCaptureMouse)
+    const bool replay_path_wanted = (cfg_replay_enabled && cfg_replay_aim && !g_lazer_in_replay_player);
+    const bool want_cursor_control = (!g_lazer_in_replay_player && (cfg_aimbot_lock || replay_path_wanted));
+
+    static double last_auto_load_check = -10.0;
+    if (replay_path_wanted && g_hwnd && ((now - last_auto_load_check) >= 1.0 || (snap_alive_now && !prev_snap_alive)))
     {
+        last_auto_load_check = now;
+        wchar_t wtitle[256] = {0};
+        int wlen = GetWindowTextW(g_hwnd, wtitle, 255);
+        if (wlen > 0)
+        {
+            char win_u8[256] = {0};
+            WideCharToMultiByte(CP_UTF8, 0, wtitle, wlen, win_u8, sizeof(win_u8) - 1, 0, 0);
+            g_replay_motion.auto_load_for_beatmap(win_u8);
+        }
+    }
+
+    if (!g_lazer_clock_running || g_lazer_resume_overlay_active || clock_paused || !aimbot_found || !want_cursor_control || !g_hwnd || ImGui::GetIO().WantCaptureMouse)
+    {
+        g_lazer_replay_path_state = replay_path_wanted ? 4 : 0;
         g_lazer_aim_override = false;
         wander_init = false;
         was_in_lazer_break = false;
@@ -1285,6 +1360,38 @@ void update_aimbot_lazer()
     float dt = ImGui::GetIO().DeltaTime;
     if (dt <= 0.0f) dt = 0.016f;
     if (dt > 0.04f) dt = 0.04f;
+
+    if (replay_path_wanted)
+    {
+        float rp_pf_x = 256.0f, rp_pf_y = 192.0f;
+        if (g_replay_motion.sample_path_at(g_lazer_clock_time_ms + (double)cfg_replay_time_offset_ms, rp_pf_x, rp_pf_y))
+        {
+            if (cfg_replay_hardrock)
+                rp_pf_y = 384.0f - rp_pf_y;
+            const float pf_origin_x = (w - 512.0f * scale) * 0.5f;
+            const float pf_origin_y = (h - 384.0f * scale) * 0.5f + 8.0f * scale;
+            const float tx = ImClamp(pf_origin_x + rp_pf_x * scale, 2.0f, w - 2.0f);
+            const float ty = ImClamp(pf_origin_y + rp_pf_y * scale, 2.0f, h - 2.0f);
+            cur_vx = (dt > 1e-4f) ? ((tx - cur_x) / dt) : 0.0f;
+            cur_vy = (dt > 1e-4f) ? ((ty - cur_y) / dt) : 0.0f;
+            cur_x = tx;
+            cur_y = ty;
+            has_cur_vel = true;
+            g_lazer_replay_path_state = 1;
+            move_client_mouse(tx, ty);
+            return;
+        }
+        g_lazer_replay_path_state = g_replay_motion.get_status().has_loaded ? 3 : 2;
+        if (!cfg_aimbot_lock)
+        {
+            g_lazer_aim_override = false;
+            return;
+        }
+    }
+    else
+    {
+        g_lazer_replay_path_state = 0;
+    }
 
     if (has_tgt || has_slider || has_spinner)
         active_play_sec += dt;
@@ -1417,7 +1524,7 @@ void update_aimbot_lazer()
         const float base_r_pf = ImClamp(cfg_spinner_radius, 14.0f, 65.0f);
         const float base_r_px = base_r_pf * scale;
         const float spin_dir = (cfg_spinner_direction == 0) ? -1.0f : 1.0f; // -1 = CCW, +1 = CW (screen Y-down)
-        const double rate = (cfg_timewarp_enabled && cfg_timewarp_rate_lazer > 0.05) ? cfg_timewarp_rate_lazer : 1.0;
+        const double rate = get_lazer_effective_rate();
 
         if (sp_time_off < 0.0)
         {
@@ -1660,7 +1767,7 @@ void update_aimbot_lazer()
 
         // Run idle wander smoothly during map intro (before circle #1), breaks, and immediately after spinner finishes
         const bool snap_alive = (now - last_snap_change_time) <= 0.25;
-        const bool break_ready = (last_committed_obj_time < 0.0) || ((now - last_committed_obj_time) > 0.35);
+        const bool break_ready = (last_committed_obj_time < 0.0) || ((now - last_committed_obj_time) > 0.55);
         if (cfg_aimbot_idle_wander && snap_alive && (break_ready || exited_spinner))
         {
             was_in_lazer_break = true;
@@ -1687,7 +1794,7 @@ void update_aimbot_lazer()
     const bool is_mouse = (cfg_aimbot_device != 0);
     const bool is_hover = (!is_mouse && cfg_aimbot_pen_grip != 0);
     const bool is_arm = (cfg_aimbot_pivot_style != 0);
-    const double rate = (cfg_timewarp_enabled && cfg_timewarp_rate_lazer > 0.05) ? cfg_timewarp_rate_lazer : 1.0;
+    const double rate = get_lazer_effective_rate();
 
     if (prev_was_slider_or_spinner)
     {
@@ -1698,39 +1805,35 @@ void update_aimbot_lazer()
     const bool target_reset_time = (time_off < prev_target_time_off - 12.0);
     const bool spinner_approach_started = (is_spinner_approach && !prev_was_spinner_approach);
     prev_was_spinner_approach = is_spinner_approach;
-    bool target_changed = spinner_approach_started || (d_prev > 12.0f) || (d_prev > 3.5f && target_reset_time);
-    // Catch subtle non-settled displacement shifts (e.g., spinner approach adjustment or small jump) cleanly without snap
+    const bool is_new_circle = spinner_approach_started || (d_prev > 12.0f) || (d_prev > 3.5f && target_reset_time);
+    bool target_changed = is_new_circle;
+    // Catch large non-settled displacement shifts without re-rolling offset on the same circle
     if (!target_changed && (move_duration <= 0.0f || move_elapsed >= move_duration))
     {
         const float err_cur = std::sqrt((raw_tx + off_x - cur_x) * (raw_tx + off_x - cur_x) + (raw_ty + off_y - cur_y) * (raw_ty + off_y - cur_y));
-        if (err_cur > 4.2f * scale)
+        if (err_cur > 14.0f * scale)
             target_changed = true;
     }
     prev_target_time_off = time_off;
-    if (target_changed)
+    if (target_changed && !is_spinner_approach && time_off < -1340.0 * rate)
     {
-        // Keep break wander / natural hand tremor flowing cleanly until circle enters approach window
-        const double lead_ms = (double)ImClamp(get_lazer_approach_lead_sec() * 1000.0f * (float)rate, 580.0f, 1300.0f);
-        if (!is_spinner_approach && time_off < -lead_ms)
+        if (prev_was_spinner_active)
         {
-            if (prev_was_spinner_active)
-            {
-                prev_was_spinner_active = false;
-                last_committed_obj_time = -100.0;
-                was_in_lazer_break = true;
-            }
-            const bool can_wander_now = was_in_lazer_break || (last_committed_obj_time < 0.0) || ((now - last_committed_obj_time) > 0.35);
-            if (cfg_aimbot_idle_wander && can_wander_now && disp.x > 100.0f && disp.y > 100.0f)
-            {
-                was_in_lazer_break = true;
-                update_lazer_idle_wander(disp.x, disp.y, dt);
-            }
-            else if (cfg_aimbot_idle_wander)
-            {
-                coast_lazer_idle_tremor(disp.x, disp.y, dt, scale);
-            }
-            return;
+            prev_was_spinner_active = false;
+            last_committed_obj_time = -100.0;
+            was_in_lazer_break = true;
         }
+        const bool can_wander_now = was_in_lazer_break || (last_committed_obj_time < 0.0) || ((now - last_committed_obj_time) > 0.55);
+        if (cfg_aimbot_idle_wander && can_wander_now && disp.x > 100.0f && disp.y > 100.0f)
+        {
+            was_in_lazer_break = true;
+            update_lazer_idle_wander(disp.x, disp.y, dt);
+        }
+        else if (cfg_aimbot_idle_wander)
+        {
+            coast_lazer_idle_tremor(disp.x, disp.y, dt, scale);
+        }
+        return;
     }
 
     prev_was_spinner_active = false;
@@ -1749,7 +1852,7 @@ void update_aimbot_lazer()
 
         prev_tx = raw_tx;
         prev_ty = raw_ty;
-        lazer_in_motion = (move_elapsed < move_duration * 0.98f) || (lazer_settled_sec < 0.055f);
+        lazer_in_motion = (move_elapsed < move_duration * 0.98f) || (lazer_settled_sec < 0.14f) || has_cur_vel;
         start_x = cur_x;
         start_y = cur_y;
 
@@ -1759,14 +1862,18 @@ void update_aimbot_lazer()
         const float d0 = std::sqrt(dx0 * dx0 + dy0 * dy0);
 
         const float max_stream_chord = ImMax(cur_radius_px * 4.5f, 135.0f * scale);
-        const bool fast_cadence = (tgt_dt > 0.010f && tgt_dt <= 0.175f);
-        const bool tight_time = (-time_off <= 190.0 * rate);
-        lazer_stream_active = !is_spinner_approach && (fast_cadence || (has_prev_chord && tight_time)) && (d0 <= max_stream_chord) && (d_prev <= max_stream_chord);
+        const bool fast_cadence = (tgt_dt > 0.010f && tgt_dt <= 0.195f);
+        const bool tight_time = (-time_off <= 195.0 * rate);
+        lazer_stream_active = !is_spinner_approach && is_new_circle && (fast_cadence || (has_prev_chord && tight_time)) && (d0 <= max_stream_chord) && (d_prev <= max_stream_chord);
 
         if (is_spinner_approach)
         {
             off_x = 0.0f;
             off_y = 0.0f;
+        }
+        else if (!is_new_circle)
+        {
+            // Keep existing landing offset on the same circle so cursor never hops inside it
         }
         else if (cfg_aimbot_random_offset > 0.0f)
         {
@@ -1797,8 +1904,8 @@ void update_aimbot_lazer()
             off_y = 0.0f;
         }
 
-        // Directional Edge Hits on jumps only (keep stream ribbon & spinner approach centered and smooth)
-        if (!lazer_stream_active && !is_spinner_approach && d0 > 45.0f * scale)
+        // Directional Edge Hits on jumps only (keep stream ribbon, same-circle retarget & spinner approach centered and smooth)
+        if (is_new_circle && !lazer_stream_active && !is_spinner_approach && d0 > 45.0f * scale)
         {
             const float in_ux = dx0 / d0;
             const float in_uy = dy0 / d0;
@@ -1808,7 +1915,7 @@ void update_aimbot_lazer()
             off_y -= in_uy * edge_px;
         }
 
-        if (is_mouse && d0 > 20.0f * scale)
+        if (is_mouse && is_new_circle && d0 > 20.0f * scale)
         {
             mouse_drift_x = ImClamp(mouse_drift_x + (dx0 / d0) * 0.45f * scale, -7.5f * scale, 7.5f * scale);
             mouse_drift_y = ImClamp(mouse_drift_y + (dy0 / d0) * 0.45f * scale, -7.5f * scale, 7.5f * scale);
@@ -1903,34 +2010,31 @@ void update_aimbot_lazer()
         }
         else
         {
+            const LazerMimicStyle eff = get_lazer_effective_style();
             const float fitts_id = log2f(1.0f + dist_pf / 32.0f);
-            const float base_fitts = is_mouse ? (0.048f + 0.035f * fitts_id) : (is_hover ? (0.044f + 0.032f * fitts_id) : (0.050f + 0.036f * fitts_id));
-            const float dt_adapt = 1.0f + ((float)rate - 1.0f) * 0.65f;
-            const float ballistic = ImClamp((base_fitts * get_lazer_pace_scale() * (0.93f + 0.14f * next_rand())) / ImMax(dt_adapt, 0.4f), 0.045f, 0.26f);
-            const double slow_blend = ImClamp((-time_off - 120.0) / 140.0, 0.0, 1.0);
-            double margin_ms = 22.0 - 14.0 * slow_blend;
-            if (early_imperfect_ms > 0.0 && margin_ms < early_imperfect_ms + 10.0)
-                margin_ms = early_imperfect_ms + 10.0;
+            const float base_fitts = eff.is_mouse ? (0.048f + 0.035f * fitts_id) : (eff.is_hover ? (0.044f + 0.032f * fitts_id) : (0.050f + 0.036f * fitts_id));
+            // Keep real-time movement law identical across DT (1.5x), NoMod (1.0x), and HT (0.75x)
+            const float ballistic = ImClamp(base_fitts * get_lazer_pace_scale() * eff.pace_mul * (0.93f + 0.14f * next_rand()), 0.045f, 0.26f);
+            const double margin_ms = (early_imperfect_ms > 0.0)
+                ? ImMax(10.0, (early_imperfect_ms + 8.0) * rate)
+                : (8.0 * rate);
             const float min_human_dur = (dist_pf > 24.0f) ? ImClamp(dist_pf / 2450.0f, 0.048f, 0.24f) : 0.032f;
             float time_left = (float)((-time_off - margin_ms) / (1000.0 * rate));
             if (time_left < min_human_dur) time_left = min_human_dur;
 
-            const float fill_ratio = get_lazer_glide_fill_ratio();
-            const float dist_glide_scale = ImClamp(0.82f + dist_pf / 480.0f, 0.82f, 1.0f);
-            float smooth_glide = (time_left > 0.07f) ? ((time_left - 0.040f) * fill_ratio * dist_glide_scale) : 0.0f;
-            if (smooth_glide > 1.15f) smooth_glide = 1.15f;
+            // Uniform continuous fill (~97% of real remaining time) reproduces DT's non-stopping flow at every tempo
+            const float continuous_dur = (time_left > 0.03f) ? (time_left * 0.97f) : time_left;
             const float desired = is_spinner_approach
-                ? ImClamp(time_left * 0.90f, 0.14f, 1.05f)
-                : ((smooth_glide > ballistic) ? smooth_glide : ballistic);
+                ? ImClamp(time_left * 0.92f, 0.14f, 1.05f)
+                : ImMax(continuous_dur, ballistic);
             move_duration = (desired < time_left) ? desired : time_left;
-            if (move_duration < min_human_dur)
-                move_duration = min_human_dur;
+            move_duration = ImClamp(move_duration, min_human_dur, 1.35f);
             if (is_spinner_approach && move_duration < 0.08f && dist > 16.0f * scale)
                 move_duration = ImClamp(dist / (900.0f * scale), 0.06f, 0.16f);
             move_elapsed = 0.0f;
 
-            // Project incoming velocity onto chord & lateral axes so sharp turns do not fling cursor sideways
-            if (has_cur_vel && (lazer_in_motion || entered_from_break) && move_duration > 0.03f && dist > 6.0f)
+            // Preserve incoming velocity momentum smoothly across all tempos (C1 continuity like DT)
+            if (has_cur_vel && move_duration > 0.03f && dist > 6.0f)
             {
                 const float ux = dx / dist;
                 const float uy = dy / dist;
@@ -1942,16 +2046,16 @@ void update_aimbot_lazer()
                 const float lat_c = ImClamp(ex * nx + ey * ny, -dist * 0.24f, dist * 0.24f);
                 ex = ux * par + nx * lat_c;
                 ey = uy * par + ny * lat_c;
-                path_m0x = 0.58f * dx + 0.42f * ex;
-                path_m0y = 0.58f * dy + 0.42f * ey;
+                path_m0x = 0.56f * dx + 0.44f * ex;
+                path_m0y = 0.56f * dy + 0.44f * ey;
             }
             else
             {
                 path_m0x = dx;
                 path_m0y = dy;
             }
-            path_m1x = dx * (lazer_in_motion ? 0.84f : 0.72f);
-            path_m1y = dy * (lazer_in_motion ? 0.84f : 0.72f);
+            path_m1x = dx * (lazer_in_motion ? 0.86f : 0.78f);
+            path_m1y = dy * (lazer_in_motion ? 0.86f : 0.78f);
 
             if (dist > 4.0f)
             {
@@ -1960,7 +2064,7 @@ void update_aimbot_lazer()
                 const float nx = -uy;
                 const float ny = ux;
 
-                if (cfg_aimbot_arc_strength > 0.001f)
+                if (eff.arc_strength > 0.001f)
                 {
                     const float pivot_x = is_arm
                         ? ((cfg_aimbot_handedness == 0) ? (w * 0.68f) : (w * 0.32f))
@@ -1977,9 +2081,9 @@ void update_aimbot_lazer()
                         const float pivot_div = is_arm ? (13.0f * ImMax(r_len, 420.0f * scale)) : (7.2f * ImMax(r_len, 240.0f * scale));
                         const float geom_bow = (dist / pivot_div) * radial_align;
                         const float organic_var = (next_rand() - 0.5f) * (is_arm ? 0.022f : 0.036f);
-                        const float pivot_mul = (is_arm ? 0.72f : 1.18f) * (is_mouse ? 0.72f : 1.0f);
+                        const float pivot_mul = (is_arm ? 0.72f : 1.18f) * (eff.is_mouse ? 0.72f : 1.0f);
                         const float max_bow = is_arm ? 0.060f : 0.105f;
-                        const float bow_ratio = ImClamp((geom_bow * pivot_mul + organic_var) * (cfg_aimbot_arc_strength / 0.12f), -max_bow, max_bow);
+                        const float bow_ratio = ImClamp((geom_bow * pivot_mul + organic_var) * (eff.arc_strength / 0.12f), -max_bow, max_bow);
                         ctrl_x = nx * (dist * bow_ratio);
                         ctrl_y = ny * (dist * bow_ratio);
                     }
@@ -2026,12 +2130,14 @@ void update_aimbot_lazer()
                 clamp_vec_len(path_m0x, path_m0y, max_tan_len);
                 clamp_vec_len(path_m1x, path_m1y, max_tan_len);
 
-                const float ov_cfg = ImClamp(cfg_aimbot_overshoot / 100.0f, 0.0f, 1.0f);
-                const float fast_flick_scale = 1.0f - ImClamp((move_duration - 0.17f) / 0.10f, 0.0f, 1.0f);
+                const float ov_cfg = ImClamp(eff.overshoot_pct / 100.0f, 0.0f, 1.0f);
+                // Scale overshoot by actual real cursor speed (pf/s) so DT and NoMod behave identically at the same speed
+                const float cur_spd_pf = (move_duration > 0.02f) ? (dist_pf / move_duration) : 0.0f;
+                const float fast_flick_scale = ImClamp((cur_spd_pf - 650.0f) / 700.0f, 0.0f, 1.0f);
                 if (!is_spinner_approach && ov_cfg > 0.01f && fast_flick_scale > 0.05f && dist_pf > 82.0f)
                 {
                     const float dist_w = ImClamp((dist_pf - 82.0f) / 210.0f, 0.0f, 1.0f);
-                    const float grip_b = is_mouse ? 0.74f : (is_hover ? 1.16f : 0.84f);
+                    const float grip_b = eff.is_mouse ? 0.74f : (eff.is_hover ? 1.16f : 0.84f);
                     const float ov_mag = ImMin(dist * (0.022f + 0.042f * ov_cfg) * dist_w * grip_b * fast_flick_scale * (0.75f + 0.50f * next_rand()), 14.0f * scale);
                     const float lat_err = (next_rand() - 0.5f) * 0.28f;
                     ov_x = (ux + nx * lat_err) * ov_mag;
@@ -2066,7 +2172,11 @@ void update_aimbot_lazer()
     else
     {
         lazer_settled_sec += dt;
-        if (lazer_settled_sec > 0.095f)
+        // Decay velocity gently instead of wiping to zero on short NoMod pauses
+        const float vel_decay = expf(-3.5f * dt);
+        cur_vx *= vel_decay;
+        cur_vy *= vel_decay;
+        if (lazer_settled_sec > 0.26f)
         {
             lazer_stream_active = false;
             cur_vx = 0.0f;

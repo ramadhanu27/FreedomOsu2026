@@ -49,3 +49,7 @@ void init_imgui_fonts();
 void draw_debug_log();
 void update_ui();
 void destroy_ui();
+#ifdef FR_LAZER
+void process_lazer_menu_visibility();
+bool is_lazer_menu_shown();
+#endif

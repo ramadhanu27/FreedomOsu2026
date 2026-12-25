@@ -18,6 +18,7 @@
 #include "lazer/scan.h"
 #include "lazer/features/aimbot.h"
 #include "lazer/features/relax.h"
+#include "lazer/features/replay_recorder.h"
 
 typedef HRESULT(__stdcall* Present)(IDXGISwapChain*, UINT, UINT);
 typedef HRESULT(__stdcall* ResizeBuffers)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
@@ -57,6 +58,7 @@ static DWORD WINAPI unload_dll_impl()
 
 void unload_dll()
 {
+    shutdown_replay_recorder_lazer();
     relax_lazer_release_key();
     MH_DisableHook(MH_ALL_HOOKS);
     CloseHandle(CreateThread(0, 0, (LPTHREAD_START_ROUTINE)unload_dll_impl, 0, 0, 0));
@@ -67,14 +69,10 @@ static inline void imgui_new_frame()
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
 
+    update_replay_recorder_lazer();
     update_aimbot_lazer();
     update_relax_lazer();
-
-    if (ImGui::IsKeyPressed(ImGuiKey_F11, false) || ImGui::IsKeyPressed(ImGuiKey_F7, false))
-    {
-        cfg_mod_menu_visible = !cfg_mod_menu_visible;
-        ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
-    }
+    process_lazer_menu_visibility();
 
     draw_debug_log();
     draw_pp_hud();
@@ -82,7 +80,7 @@ static inline void imgui_new_frame()
     io.MouseDrawCursor = io.WantCaptureMouse;
 
     update_ui();
-    if (!cfg_mod_menu_visible && !cfg_show_debug_log)
+    if (!is_lazer_menu_shown() && !cfg_show_debug_log)
         io.MouseDrawCursor = false;
 
     ImGui::EndFrame();
@@ -209,7 +207,7 @@ HRESULT __stdcall hkPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
     ImGui_ImplDX11_NewFrame();
     imgui_new_frame();
     pContext->OMSetRenderTargets(1, &pRenderTargetView, NULL);
-    if (cfg_mod_menu_visible || cfg_show_debug_log || cfg_pp_counter_enabled)
+    if (is_lazer_menu_shown() || cfg_show_debug_log || cfg_pp_counter_enabled)
     {
         ImGui::Render();
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());

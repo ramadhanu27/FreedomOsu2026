@@ -1,9 +1,19 @@
 #include "lazer/features/relax.h"
 #include "lazer/features/aimbot.h"
+#include "lazer/sharp.h"
 #include "memory.h"
 #include "ui/debug_log.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <vector>
+
+#define INT32_BYTEA(i) \
+    (uint8_t)(((uint32_t)(i) & 0x000000FFu)), \
+    (uint8_t)(((uint32_t)(i) & 0x0000FF00u) >> 8), \
+    (uint8_t)(((uint32_t)(i) & 0x00FF0000u) >> 16), \
+    (uint8_t)(((uint32_t)(i) & 0xFF000000u) >> 24)
 
 #define INT64_BYTEA(i) \
     (uint8_t)(((i) & 0x00000000000000FFULL)), \
@@ -196,6 +206,79 @@ void update_relax_lazer()
     }
 }
 
+static inline void append_fat_hdr(std::vector<uint8_t> &out, uint16_t flags, uint16_t max_stack,
+                                  uint32_t code_size, uint32_t local_sig)
+{
+    uint16_t hdr_flags = (uint16_t)((flags & 0x0FFFu) | (3u << 12));
+    uint8_t hdr[12] = {
+        (uint8_t)(hdr_flags & 0xFFu), (uint8_t)((hdr_flags >> 8) & 0xFFu),
+        (uint8_t)(max_stack & 0xFFu), (uint8_t)((max_stack >> 8) & 0xFFu),
+        INT32_BYTEA(code_size),
+        INT32_BYTEA(local_sig)
+    };
+    out.insert(out.end(), hdr, hdr + 12);
+}
+
+static inline void patch_rel8(std::vector<uint8_t> &buf, size_t op_off, size_t target_off)
+{
+    int rel = (int)target_off - (int)(op_off + 2);
+    buf[op_off + 1] = (uint8_t)(int8_t)rel;
+}
+
+static bool get_eh_max_end(const uint8_t *eh_data, size_t eh_size, uint32_t *out_max_end)
+{
+    if (!eh_data || eh_size < 4 || !out_max_end)
+        return false;
+    bool fat_eh = (eh_data[0] & 0x40u) != 0;
+    size_t clause_sz = fat_eh ? 24u : 12u;
+    size_t clause_cnt = (eh_size - 4u) / clause_sz;
+    uint32_t max_end = 0;
+    for (size_t c = 0; c < clause_cnt; ++c)
+    {
+        const uint8_t *cl = eh_data + 4u + c * clause_sz;
+        uint32_t end = 0;
+        if (fat_eh)
+        {
+            uint32_t h_off = *(const uint32_t *)(cl + 12);
+            uint32_t h_len = *(const uint32_t *)(cl + 16);
+            end = h_off + h_len;
+        }
+        else
+        {
+            uint16_t h_off = *(const uint16_t *)(cl + 5);
+            uint8_t h_len = cl[7];
+            end = (uint32_t)h_off + (uint32_t)h_len;
+        }
+        if (end > max_end)
+            max_end = end;
+    }
+    *out_max_end = max_end;
+    return true;
+}
+
+static void shift_eh_clauses(std::vector<uint8_t> &eh_copy, uint32_t delta)
+{
+    if (eh_copy.size() < 4)
+        return;
+    bool fat_eh = (eh_copy[0] & 0x40u) != 0;
+    size_t clause_sz = fat_eh ? 24u : 12u;
+    size_t clause_cnt = (eh_copy.size() - 4u) / clause_sz;
+    for (size_t c = 0; c < clause_cnt; ++c)
+    {
+        uint8_t *cl = eh_copy.data() + 4u + c * clause_sz;
+        if (fat_eh)
+        {
+            *(uint32_t *)(cl + 4) += delta;
+            *(uint32_t *)(cl + 12) += delta;
+        }
+        else
+        {
+            *(uint16_t *)(cl + 2) = (uint16_t)(*(uint16_t *)(cl + 2) + delta);
+            *(uint16_t *)(cl + 5) = (uint16_t)(*(uint16_t *)(cl + 5) + delta);
+        }
+    }
+}
+
 bool init_relax(uintptr_t ruleset_base)
 {
     if (!ruleset_base)
@@ -204,176 +287,206 @@ bool init_relax(uintptr_t ruleset_base)
         return false;
     }
 
-    // DrawableHitCircle.CheckForResult(bool userTriggered, double timeOffset)
-    // Token 0x060004D4 in osu.Game.Rulesets.Osu.dll (2026.1117.0-lazer)
-    // Aimbot prefix (122 bytes) + Relax prefix (92 bytes) + Original IL (199 bytes) = 413 bytes (0x0000019D)
-    uint8_t methodBody[] = {
-        // Fat header: Flags=0x3013 (Fat | InitLocals | Size=3), MaxStack=6, CodeSize=413, LocalSig=0x11000098
-        0x13, 0x30, 0x06, 0x00, 0x9D, 0x01, 0x00, 0x00, 0x98, 0x00, 0x00, 0x11,
+    // 1. DrawableHitCircle.CheckForResult(bool userTriggered, double timeOffset)
+    uint32_t tok_check = find_method_token(ruleset_base, "osu.Game.Rulesets.Osu.Objects.Drawables", "DrawableHitCircle", "CheckForResult", 2);
+    uint32_t tok_get_hitarea = find_method_token(ruleset_base, "osu.Game.Rulesets.Osu.Objects.Drawables", "DrawableHitCircle", "get_HitArea", 0);
+    uint32_t tok_get_quad = find_memberref_token(ruleset_base, "osu.Framework.Graphics", "Drawable", "get_ScreenSpaceDrawQuad");
+    uint32_t tok_quad_type = find_type_token(ruleset_base, "osu.Framework.Graphics.Primitives", "Quad");
+    uint32_t tok_vec2_type = find_type_token(ruleset_base, "osuTK", "Vector2");
+    uint32_t tok_quad_centre = find_memberref_token(ruleset_base, "osu.Framework.Graphics.Primitives", "Quad", "get_Centre");
+    uint32_t tok_get_hovered = find_memberref_token(ruleset_base, "osu.Framework.Graphics", "Drawable", "get_IsHovered");
 
-        // Aimbot target capture prefix (122 bytes)
-        0x21, INT64_BYTEA((uintptr_t)&cfg_aimbot_lock),
-        0xE0,
-        0x47,
-        0x2C, 0x6D,
-        0x03,
-        0x2D, 0x6A,
-        0x04,
-        0x23, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x95, 0xC0, // -1350.0
-        0x32, 0x5E,                                           // blt.s (skip if timeOffset < -1350.0)
-        0x04,
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_best_time_offset),
-        0xE0,
-        0x4F,
-        0x31, 0x50,                                           // ble.s (skip if timeOffset <= best)
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_best_time_offset),
-        0xE0,
-        0x04,
-        0x57,
-        0x21, INT64_BYTEA((uintptr_t)g_lazer_quad_buf),
-        0xE0,
-        0x02,
-        0x6F, 0xC5, 0x04, 0x00, 0x06,
-        0x6F, 0x1A, 0x01, 0x00, 0x0A,
-        0x81, 0x86, 0x00, 0x00, 0x01,
-        0x21, INT64_BYTEA((uintptr_t)g_lazer_vec2_buf),
-        0xE0,
-        0x21, INT64_BYTEA((uintptr_t)g_lazer_quad_buf),
-        0xE0,
-        0x28, 0x5A, 0x01, 0x00, 0x0A,
-        0x81, 0x2C, 0x00, 0x00, 0x01,
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_has_target),
-        0xE0,
-        0x17,
-        0x52,
-
-        // Relax prefix (92 bytes):
-        //   if (cfg_relax_lock) {
-        //     if (timeOffset < g_lazer_relax_offset_ms) { if (userTriggered) return; }
-        //     else if (!userTriggered && (!cfg_relax_check_pos || HitArea.IsHovered)) {
-        //       userTriggered = true; g_lazer_relax_last_hit_toff = timeOffset; g_lazer_relax_hit_seq++;
-        //     }
-        //   }
-        0x21, INT64_BYTEA((uintptr_t)&cfg_relax_lock),
-        0xE0,
-        0x47,
-        0x2C, 0x4F,                                           // brfalse.s skip_relax (+79)
-        0x04,
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_relax_offset_ms),
-        0xE0,
-        0x4F,
-        0x32, 0x3D,                                           // blt.s lt_offset (+61)
-        0x03,
-        0x2D, 0x3E,                                           // brtrue.s skip_relax (+62)
-        0x21, INT64_BYTEA((uintptr_t)&cfg_relax_check_pos),
-        0xE0,
-        0x47,
-        0x2C, 0x0D,                                           // brfalse.s do_trigger (+13)
-        0x02,
-        0x6F, 0xC5, 0x04, 0x00, 0x06,                         // get_HitArea()
-        0x6F, 0xAE, 0x05, 0x00, 0x0A,                         // get_IsHovered()
-        0x2C, 0x24,                                           // brfalse.s skip_relax (+36)
-        0x17,                                                 // ldc.i4.1 (do_trigger)
-        0x10, 0x01,                                           // starg.s 1 (userTriggered = true)
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_relax_last_hit_toff),
-        0xE0, 0x04, 0x57,                                     // g_lazer_relax_last_hit_toff = timeOffset
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_relax_hit_seq),
-        0xE0, 0x25, 0x4A, 0x17, 0x58, 0x54,                   // g_lazer_relax_hit_seq++
-        0x2B, 0x04,                                           // br.s skip_relax (+4)
-        0x03,                                                 // ldarg.1 (lt_offset)
-        0x2C, 0x01,                                           // brfalse.s skip_relax (+1)
-        0x2A,                                                 // ret (drop premature key trigger)
-
-        // Original CheckForResult IL (199 bytes)
-        0x03, 0x2D, 0x3F, 0x02, 0x28, 0x13, 0x01, 0x00, 0x0A, 0x6F, 0xD2, 0x03, 0x00, 0x0A, 0x04, 0x6F,
-        0x4A, 0x04, 0x00, 0x0A, 0x2D, 0x2B, 0x02, 0x7E, 0x70, 0x05, 0x00, 0x04, 0x25, 0x2D, 0x17, 0x26,
-        0x7E, 0x6D, 0x05, 0x00, 0x04, 0xFE, 0x06, 0xAE, 0x0D, 0x00, 0x06, 0x73, 0x4B, 0x04, 0x00, 0x0A,
-        0x25, 0x80, 0x70, 0x05, 0x00, 0x04, 0x02, 0x28, 0xD5, 0x04, 0x00, 0x06, 0x28, 0xEC, 0x00, 0x00,
-        0x2B, 0x2A, 0x02, 0x04, 0x6F, 0xD6, 0x04, 0x00, 0x06, 0x0A, 0x02, 0x7B, 0xEA, 0x01, 0x00, 0x04,
-        0x25, 0x2D, 0x0C, 0x26, 0x12, 0x02, 0xFE, 0x15, 0x06, 0x01, 0x00, 0x1B, 0x08, 0x2B, 0x17, 0x02,
-        0x02, 0x28, 0x50, 0x01, 0x00, 0x0A, 0x7B, 0x51, 0x01, 0x00, 0x0A, 0x06, 0x6F, 0x4D, 0x04, 0x00,
-        0x0A, 0x73, 0x4E, 0x04, 0x00, 0x0A, 0x0B, 0x12, 0x01, 0x28, 0x4F, 0x04, 0x00, 0x0A, 0x17, 0x33,
-        0x06, 0x02, 0x6F, 0xF4, 0x04, 0x00, 0x06, 0x06, 0x2C, 0x0A, 0x12, 0x01, 0x28, 0x4F, 0x04, 0x00,
-        0x0A, 0x18, 0x2E, 0x01, 0x2A, 0x02, 0x7E, 0x71, 0x05, 0x00, 0x04, 0x25, 0x2D, 0x17, 0x26, 0x7E,
-        0x6D, 0x05, 0x00, 0x04, 0xFE, 0x06, 0xAF, 0x0D, 0x00, 0x06, 0x73, 0x50, 0x04, 0x00, 0x0A, 0x25,
-        0x80, 0x71, 0x05, 0x00, 0x04, 0x06, 0x02, 0x28, 0xD5, 0x04, 0x00, 0x06, 0x73, 0x51, 0x04, 0x00,
-        0x0A, 0x28, 0xED, 0x00, 0x00, 0x2B, 0x2A
-    };
-
-    if (!patch_managed_method(ruleset_base, 0x060004D4, methodBody, sizeof(methodBody), "relax"))
+    ManagedMethodInfo check_mi;
+    if (!tok_check || !tok_get_hitarea || !tok_get_quad || !tok_quad_type || !tok_vec2_type || !tok_quad_centre || !tok_get_hovered ||
+        !read_managed_method(ruleset_base, tok_check, &check_mi) || check_mi.has_eh || !check_mi.code || check_mi.code_size == 0)
+    {
+        FR_ERROR("relax: failed to resolve CheckForResult metadata");
         return false;
+    }
 
-    // SliderInputManager.updateTracking(bool) -> Token 0x060005D5 in osu.Game.Rulesets.Osu.dll
-    // Native Relax slider hold: keeps slider Tracking = true when cfg_relax_lock && HeadCircle.Judged && IsMouseInFollowArea
-    uint8_t sliderTrackBody[] = {
-        // Fat header: Flags=0x301B (Fat | InitLocals | MoreSects), MaxStack=6, CodeSize=459 (0x1CB), LocalSig=0x110000B8
-        0x1B, 0x30, 0x06, 0x00, 0xCB, 0x01, 0x00, 0x00, 0xB8, 0x00, 0x00, 0x11,
-        // Original IL [0..370) (370 bytes; EH is within [258..319), unaffected by later insertion)
-        0x02, 0x28, 0xCB, 0x05, 0x00, 0x06, 0x25, 0x2D, 0x04, 0x26, 0x16, 0x2B, 0x05, 0x6F, 0x07, 0x02,
-        0x00, 0x0A, 0x2C, 0x4A, 0x02, 0x7B, 0x22, 0x02, 0x00, 0x04, 0x6F, 0x0F, 0x05, 0x00, 0x06, 0x7B,
-        0x8D, 0x02, 0x00, 0x04, 0x0D, 0x09, 0x12, 0x04, 0x6F, 0xDE, 0x04, 0x00, 0x0A, 0x2C, 0x1D, 0x02,
-        0x28, 0x50, 0x01, 0x00, 0x0A, 0x7B, 0x51, 0x01, 0x00, 0x0A, 0x11, 0x04, 0x7B, 0xDF, 0x04, 0x00,
-        0x0A, 0x34, 0x09, 0x09, 0x6F, 0xE0, 0x04, 0x00, 0x0A, 0x26, 0x2B, 0xD9, 0x02, 0x09, 0x6F, 0xE1,
-        0x04, 0x00, 0x0A, 0x7B, 0xE2, 0x04, 0x00, 0x0A, 0x28, 0xCA, 0x05, 0x00, 0x06, 0x2A, 0x02, 0x28,
-        0xC9, 0x05, 0x00, 0x06, 0x0A, 0x02, 0x28, 0xD6, 0x05, 0x00, 0x06, 0x0B, 0x12, 0x01, 0x28, 0x86,
-        0x01, 0x00, 0x0A, 0x2D, 0x0C, 0x02, 0x7C, 0x1F, 0x02, 0x00, 0x04, 0xFE, 0x15, 0xAB, 0x00, 0x00,
-        0x1B, 0x12, 0x01, 0x28, 0x86, 0x01, 0x00, 0x0A, 0x2C, 0x42, 0x02, 0x7C, 0x1F, 0x02, 0x00, 0x04,
-        0x28, 0x8E, 0x02, 0x00, 0x0A, 0x2D, 0x35, 0x12, 0x01, 0x28, 0x87, 0x01, 0x00, 0x0A, 0x17, 0x2E,
-        0x03, 0x17, 0x2B, 0x01, 0x16, 0x13, 0x05, 0x02, 0x7B, 0x20, 0x02, 0x00, 0x04, 0x11, 0x05, 0x6F,
-        0xA7, 0x01, 0x00, 0x0A, 0x2D, 0x16, 0x02, 0x02, 0x28, 0x50, 0x01, 0x00, 0x0A, 0x7B, 0x51, 0x01,
-        0x00, 0x0A, 0x73, 0x8F, 0x02, 0x00, 0x0A, 0x7D, 0x1F, 0x02, 0x00, 0x04, 0x02, 0x7B, 0x22, 0x02,
-        0x00, 0x04, 0x6F, 0xF3, 0x04, 0x00, 0x06, 0x2D, 0x01, 0x2A, 0x02, 0x7B, 0x20, 0x02, 0x00, 0x04,
-        0x6F, 0xDA, 0x03, 0x00, 0x0A, 0x16, 0x0C, 0x02, 0x7B, 0x22, 0x02, 0x00, 0x04, 0x6F, 0xF3, 0x04,
-        0x00, 0x06, 0x6F, 0x21, 0x00, 0x00, 0x06, 0x13, 0x07, 0x12, 0x07, 0x28, 0xCF, 0x04, 0x00, 0x0A,
-        0x13, 0x06, 0x2B, 0x22, 0x12, 0x06, 0x28, 0xD0, 0x04, 0x00, 0x0A, 0x13, 0x08, 0x02, 0x11, 0x08,
-        0x28, 0xD7, 0x05, 0x00, 0x06, 0x2C, 0x02, 0x17, 0x0C, 0x02, 0x7B, 0x20, 0x02, 0x00, 0x04, 0x11,
-        0x08, 0x6F, 0xDB, 0x03, 0x00, 0x0A, 0x12, 0x06, 0x28, 0xD1, 0x04, 0x00, 0x0A, 0x2D, 0xD5, 0xDE,
-        0x0E, 0x12, 0x06, 0xFE, 0x16, 0x1B, 0x01, 0x00, 0x1B, 0x6F, 0x3E, 0x00, 0x00, 0x0A, 0xDC, 0x02,
-        0x02, 0x7B, 0x22, 0x02, 0x00, 0x04, 0x6F, 0x14, 0x01, 0x00, 0x0A, 0x2C, 0x22, 0x02, 0x28, 0x50,
-        0x01, 0x00, 0x0A, 0x7B, 0x51, 0x01, 0x00, 0x0A, 0x02, 0x7B, 0x22, 0x02, 0x00, 0x04, 0x6F, 0x0E,
-        0x05, 0x00, 0x06, 0x28, 0x18, 0x01, 0x00, 0x0A, 0xFE, 0x03, 0x16, 0xFE, 0x01, 0x2B, 0x01, 0x17,
-        0x03, 0x5F,
-        // Replaced byte [370] (0x08) with (ldloc.2 || (g_lazer_relax_hold_active && this.slider.HeadCircle.Judged)) (30 bytes)
-        0x08,
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_relax_hold_active), 0xE0, 0x47,
-        0x02, 0x7B, 0x22, 0x02, 0x00, 0x04,                         // this.slider
-        0x6F, 0x10, 0x05, 0x00, 0x06,                               // get_HeadCircle()
-        0x6F, 0xC3, 0x01, 0x00, 0x0A,                               // get_Judged()
-        0x5F,                                                       // and
-        0x60,                                                       // or
-        // Original IL [371..430) (59 bytes)
-        0x5F, 0x28, 0xCA, 0x05, 0x00, 0x06, 0x06, 0x02, 0x28, 0xC9, 0x05, 0x00, 0x06, 0x2E, 0x2B, 0x02,
-        0x7B, 0x22, 0x02, 0x00, 0x04, 0x6F, 0x0F, 0x05, 0x00, 0x06, 0x7B, 0x8D, 0x02, 0x00, 0x04, 0x02,
-        0x28, 0x50, 0x01, 0x00, 0x0A, 0x7B, 0x51, 0x01, 0x00, 0x0A, 0x02, 0x28, 0xC9, 0x05, 0x00, 0x06,
-        0x73, 0xE3, 0x04, 0x00, 0x0A, 0x6F, 0xE4, 0x04, 0x00, 0x0A, 0x2A,
-        // 4-byte alignment padding (459 -> 460) + original Small EH table (16 bytes)
-        0x00,
-        0x01, 0x10, 0x00, 0x00, 0x02, 0x00, 0x02, 0x01, 0x2F, 0x31, 0x01, 0x0E, 0x00, 0x00, 0x00, 0x00
-    };
-    if (!patch_managed_method(ruleset_base, 0x060005D5, sliderTrackBody, sizeof(sliderTrackBody), "relax_slider_track"))
-        FR_ERROR("relax: SliderInputManager.updateTracking patch failed (non-fatal)");
+    {
+        std::vector<uint8_t> il;
+        il.reserve(256 + check_mi.code_size);
 
-    // DrawableSpinner.correctButtonPressed() -> Token 0x060005A9 in osu.Game.Rulesets.Osu.dll
+        // Aimbot target capture prefix
+        uint8_t aim_s1[] = { 0x21, INT64_BYTEA((uintptr_t)&cfg_aimbot_lock), 0xE0, 0x47 };
+        il.insert(il.end(), aim_s1, aim_s1 + sizeof(aim_s1));
+        size_t br_aim1 = il.size(); il.push_back(0x2C); il.push_back(0x00);
+
+        il.push_back(0x03);
+        size_t br_aim2 = il.size(); il.push_back(0x2D); il.push_back(0x00);
+
+        uint8_t aim_s3[] = { 0x04, 0x23, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x95, 0xC0 }; // -1350.0
+        il.insert(il.end(), aim_s3, aim_s3 + sizeof(aim_s3));
+        size_t br_aim3 = il.size(); il.push_back(0x32); il.push_back(0x00);
+
+        uint8_t aim_s4[] = { 0x04, 0x21, INT64_BYTEA((uintptr_t)&g_lazer_best_time_offset), 0xE0, 0x4F };
+        il.insert(il.end(), aim_s4, aim_s4 + sizeof(aim_s4));
+        size_t br_aim4 = il.size(); il.push_back(0x31); il.push_back(0x00);
+
+        uint8_t aim_cap[] = {
+            0x21, INT64_BYTEA((uintptr_t)&g_lazer_best_time_offset), 0xE0, 0x04, 0x57,
+            0x21, INT64_BYTEA((uintptr_t)g_lazer_quad_buf), 0xE0,
+            0x02, 0x6F, INT32_BYTEA(tok_get_hitarea), 0x6F, INT32_BYTEA(tok_get_quad), 0x81, INT32_BYTEA(tok_quad_type),
+            0x21, INT64_BYTEA((uintptr_t)g_lazer_vec2_buf), 0xE0,
+            0x21, INT64_BYTEA((uintptr_t)g_lazer_quad_buf), 0xE0,
+            0x28, INT32_BYTEA(tok_quad_centre), 0x81, INT32_BYTEA(tok_vec2_type),
+            0x21, INT64_BYTEA((uintptr_t)&g_lazer_has_target), 0xE0, 0x17, 0x52
+        };
+        il.insert(il.end(), aim_cap, aim_cap + sizeof(aim_cap));
+
+        size_t relax_start = il.size();
+        patch_rel8(il, br_aim1, relax_start);
+        patch_rel8(il, br_aim2, relax_start);
+        patch_rel8(il, br_aim3, relax_start);
+        patch_rel8(il, br_aim4, relax_start);
+
+        // Relax prefix
+        uint8_t rx_s1[] = { 0x21, INT64_BYTEA((uintptr_t)&cfg_relax_lock), 0xE0, 0x47 };
+        il.insert(il.end(), rx_s1, rx_s1 + sizeof(rx_s1));
+        size_t br_rx_skip1 = il.size(); il.push_back(0x2C); il.push_back(0x00);
+
+        uint8_t rx_s2[] = { 0x04, 0x21, INT64_BYTEA((uintptr_t)&g_lazer_relax_offset_ms), 0xE0, 0x4F };
+        il.insert(il.end(), rx_s2, rx_s2 + sizeof(rx_s2));
+        size_t br_rx_lt = il.size(); il.push_back(0x32); il.push_back(0x00);
+
+        il.push_back(0x03);
+        size_t br_rx_skip2 = il.size(); il.push_back(0x2D); il.push_back(0x00);
+
+        uint8_t rx_s3[] = { 0x21, INT64_BYTEA((uintptr_t)&cfg_relax_check_pos), 0xE0, 0x47 };
+        il.insert(il.end(), rx_s3, rx_s3 + sizeof(rx_s3));
+        size_t br_rx_trig = il.size(); il.push_back(0x2C); il.push_back(0x00);
+
+        uint8_t rx_hov[] = { 0x02, 0x6F, INT32_BYTEA(tok_get_hitarea), 0x6F, INT32_BYTEA(tok_get_hovered) };
+        il.insert(il.end(), rx_hov, rx_hov + sizeof(rx_hov));
+        size_t br_rx_skip3 = il.size(); il.push_back(0x2C); il.push_back(0x00);
+
+        size_t trig_off = il.size();
+        uint8_t rx_trig[] = {
+            0x17, 0x10, 0x01, // userTriggered = true
+            0x21, INT64_BYTEA((uintptr_t)&g_lazer_relax_last_hit_toff), 0xE0, 0x04, 0x57,
+            0x21, INT64_BYTEA((uintptr_t)&g_lazer_relax_hit_seq), 0xE0, 0x25, 0x4A, 0x17, 0x58, 0x54
+        };
+        il.insert(il.end(), rx_trig, rx_trig + sizeof(rx_trig));
+        size_t br_rx_done = il.size(); il.push_back(0x2B); il.push_back(0x00);
+
+        size_t lt_off = il.size();
+        il.push_back(0x03);
+        size_t br_rx_skip4 = il.size(); il.push_back(0x2C); il.push_back(0x00);
+        il.push_back(0x2A); // ret
+
+        size_t orig_off = il.size();
+        patch_rel8(il, br_rx_skip1, orig_off);
+        patch_rel8(il, br_rx_lt, lt_off);
+        patch_rel8(il, br_rx_skip2, orig_off);
+        patch_rel8(il, br_rx_trig, trig_off);
+        patch_rel8(il, br_rx_skip3, orig_off);
+        patch_rel8(il, br_rx_done, orig_off);
+        patch_rel8(il, br_rx_skip4, orig_off);
+
+        il.insert(il.end(), check_mi.code, check_mi.code + check_mi.code_size);
+
+        std::vector<uint8_t> body;
+        body.reserve(12 + il.size());
+        append_fat_hdr(body, 0x3013, (std::max)(check_mi.max_stack, (uint16_t)6), (uint32_t)il.size(), check_mi.local_sig);
+        body.insert(body.end(), il.begin(), il.end());
+
+        if (!patch_managed_method(ruleset_base, tok_check, body.data(), body.size(), "relax"))
+            return false;
+    }
+
+    // 2. SliderInputManager.updateTracking(bool)
+    // Native Relax slider hold: keeps slider Tracking = true when g_lazer_relax_hold_active && this.slider.HeadCircle.Judged
+    uint32_t tok_upd_track = find_method_token(ruleset_base, "osu.Game.Rulesets.Osu.Objects.Drawables", "SliderInputManager", "updateTracking", 1);
+    uint32_t fld_slider = find_field_token(ruleset_base, "osu.Game.Rulesets.Osu.Objects.Drawables", "SliderInputManager", "slider");
+    uint32_t tok_head_circle = find_method_token(ruleset_base, "osu.Game.Rulesets.Osu.Objects.Drawables", "DrawableSlider", "get_HeadCircle", 0);
+    uint32_t tok_judged = find_memberref_token(ruleset_base, "osu.Game.Rulesets.Objects.Drawables", "DrawableHitObject", "get_Judged");
+
+    ManagedMethodInfo sl_mi;
+    uint32_t sl_eh_end = 0;
+    if (tok_upd_track && fld_slider && tok_head_circle && tok_judged &&
+        read_managed_method(ruleset_base, tok_upd_track, &sl_mi) &&
+        sl_mi.has_eh && sl_mi.eh_data && sl_mi.eh_size >= 16 &&
+        get_eh_max_end(sl_mi.eh_data, sl_mi.eh_size, &sl_eh_end) &&
+        sl_mi.code && sl_mi.code_size > sl_eh_end + 8)
+    {
+        const uint8_t needle[5] = { 0x03, 0x5F, 0x08, 0x5F, 0x28 };
+        uint32_t replace_off = 0;
+        for (uint32_t i = sl_eh_end; i + sizeof(needle) <= sl_mi.code_size; ++i)
+        {
+            if (memcmp(sl_mi.code + i, needle, sizeof(needle)) == 0)
+            {
+                replace_off = i + 2;
+                break;
+            }
+        }
+        if (replace_off > 0)
+        {
+            uint8_t inject[] = {
+                0x08,
+                0x21, INT64_BYTEA((uintptr_t)&g_lazer_relax_hold_active), 0xE0, 0x47,
+                0x02, 0x7B, INT32_BYTEA(fld_slider),
+                0x6F, INT32_BYTEA(tok_head_circle),
+                0x6F, INT32_BYTEA(tok_judged),
+                0x5F, // and
+                0x60  // or
+            };
+            uint32_t new_code_size = sl_mi.code_size - 1u + (uint32_t)sizeof(inject);
+            std::vector<uint8_t> body;
+            body.reserve(12 + new_code_size + 4 + sl_mi.eh_size);
+            append_fat_hdr(body, 0x301B, (std::max)(sl_mi.max_stack, (uint16_t)6), new_code_size, sl_mi.local_sig);
+            body.insert(body.end(), sl_mi.code, sl_mi.code + replace_off);
+            body.insert(body.end(), inject, inject + sizeof(inject));
+            body.insert(body.end(), sl_mi.code + replace_off + 1, sl_mi.code + sl_mi.code_size);
+            uint32_t pad = (4u - (new_code_size & 3u)) & 3u;
+            for (uint32_t p = 0; p < pad; ++p) body.push_back(0x00);
+            body.insert(body.end(), sl_mi.eh_data, sl_mi.eh_data + sl_mi.eh_size);
+            if (!patch_managed_method(ruleset_base, tok_upd_track, body.data(), body.size(), "relax_slider_track"))
+                FR_ERROR("relax: SliderInputManager.updateTracking patch failed (non-fatal)");
+        }
+        else
+        {
+            FR_ERROR("relax: SliderInputManager.updateTracking anchor not found (non-fatal)");
+        }
+    }
+    else
+    {
+        FR_ERROR("relax: SliderInputManager.updateTracking metadata invalid (non-fatal)");
+    }
+
+    // 3. DrawableSpinner.correctButtonPressed()
     // Native Relax spinner button hold regardless of user keybinds
-    uint8_t spinnerBtnBody[] = {
-        // Fat header: Flags=0x301B (Fat | InitLocals | MoreSects), MaxStack=2, CodeSize=95 (0x5F), LocalSig=0x110000B3
-        0x1B, 0x30, 0x02, 0x00, 0x5F, 0x00, 0x00, 0x00, 0xB3, 0x00, 0x00, 0x11,
-        // Prefix (15 bytes): if (g_lazer_relax_hold_active) return true;
-        0x21, INT64_BYTEA((uintptr_t)&g_lazer_relax_hold_active), 0xE0, 0x47,
-        0x2C, 0x02,
-        0x17, 0x2A,
-        // Original IL (80 bytes)
-        0x02, 0x28, 0xF3, 0x04, 0x00, 0x06, 0x2D, 0x02, 0x16, 0x2A, 0x02, 0x28, 0xF3, 0x04, 0x00, 0x06,
-        0x6F, 0x21, 0x00, 0x00, 0x06, 0x0B, 0x12, 0x01, 0x28, 0xCF, 0x04, 0x00, 0x0A, 0x0A, 0x2B, 0x13,
-        0x12, 0x00, 0x28, 0xD0, 0x04, 0x00, 0x0A, 0x0C, 0x08, 0x2C, 0x04, 0x08, 0x17, 0x33, 0x04, 0x17,
-        0x0D, 0xDE, 0x1B, 0x12, 0x00, 0x28, 0xD1, 0x04, 0x00, 0x0A, 0x2D, 0xE4, 0xDE, 0x0E, 0x12, 0x00,
-        0xFE, 0x16, 0x1B, 0x01, 0x00, 0x1B, 0x6F, 0x3E, 0x00, 0x00, 0x0A, 0xDC, 0x16, 0x2A, 0x09, 0x2A,
-        // 4-byte alignment padding (95 -> 96) + shifted Small EH table (+15: try=0x2D..0x4D, handler=0x4D..0x5B)
-        0x00,
-        0x01, 0x10, 0x00, 0x00, 0x02, 0x00, 0x2D, 0x00, 0x20, 0x4D, 0x00, 0x0E, 0x00, 0x00, 0x00, 0x00
-    };
-    if (!patch_managed_method(ruleset_base, 0x060005A9, spinnerBtnBody, sizeof(spinnerBtnBody), "relax_spinner_btn"))
-        FR_ERROR("relax: DrawableSpinner.correctButtonPressed patch failed (non-fatal)");
+    uint32_t tok_spin_btn = find_method_token(ruleset_base, "osu.Game.Rulesets.Osu.Objects.Drawables", "DrawableSpinner", "correctButtonPressed", 0);
+    ManagedMethodInfo sp_mi;
+    if (tok_spin_btn && read_managed_method(ruleset_base, tok_spin_btn, &sp_mi) &&
+        sp_mi.has_eh && sp_mi.eh_data && sp_mi.eh_size >= 16 && sp_mi.code && sp_mi.code_size > 0)
+    {
+        uint8_t prefix[] = {
+            0x21, INT64_BYTEA((uintptr_t)&g_lazer_relax_hold_active), 0xE0, 0x47,
+            0x2C, 0x02,
+            0x17, 0x2A
+        };
+        uint32_t prefix_len = (uint32_t)sizeof(prefix);
+        uint32_t new_code_size = prefix_len + sp_mi.code_size;
+        std::vector<uint8_t> eh_copy(sp_mi.eh_data, sp_mi.eh_data + sp_mi.eh_size);
+        shift_eh_clauses(eh_copy, prefix_len);
+
+        std::vector<uint8_t> body;
+        body.reserve(12 + new_code_size + 4 + eh_copy.size());
+        append_fat_hdr(body, 0x301B, (std::max)(sp_mi.max_stack, (uint16_t)2), new_code_size, sp_mi.local_sig);
+        body.insert(body.end(), prefix, prefix + prefix_len);
+        body.insert(body.end(), sp_mi.code, sp_mi.code + sp_mi.code_size);
+        uint32_t pad = (4u - (new_code_size & 3u)) & 3u;
+        for (uint32_t p = 0; p < pad; ++p) body.push_back(0x00);
+        body.insert(body.end(), eh_copy.begin(), eh_copy.end());
+
+        if (!patch_managed_method(ruleset_base, tok_spin_btn, body.data(), body.size(), "relax_spinner_btn"))
+            FR_ERROR("relax: DrawableSpinner.correctButtonPressed patch failed (non-fatal)");
+    }
+    else
+    {
+        FR_ERROR("relax: DrawableSpinner.correctButtonPressed metadata invalid (non-fatal)");
+    }
 
     relax_found = true;
     return true;

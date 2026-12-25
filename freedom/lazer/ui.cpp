@@ -1,4 +1,6 @@
 #include "ui/ui.h"
+#include "features/replay_motion.h"
+#include "lazer/features/replay_recorder.h"
 #include "pp_counter.h"
 #include "lazer/features/timewarp.h"
 #include "lazer/features/relax.h"
@@ -7,6 +9,58 @@
 ImFont *font = 0;
 HHOOK oWndProc = 0;
 char song_name_u8[256] = "Freedom " FR_VERSION;
+extern HWND g_hwnd;
+static bool g_lazer_gameplay_menu_peek = false;
+static bool g_lazer_prev_in_gameplay = false;
+
+static bool lazer_hide_effectively_active()
+{
+    if (!cfg_mod_menu_visible)
+        return true;
+    if (cfg_auto_hide_in_game && is_lazer_gameplay_active() && !g_lazer_gameplay_menu_peek)
+        return true;
+    return false;
+}
+
+void process_lazer_menu_visibility()
+{
+    const bool in_gp = is_lazer_gameplay_active();
+    if (in_gp && !g_lazer_prev_in_gameplay)
+        g_lazer_gameplay_menu_peek = false;
+    g_lazer_prev_in_gameplay = in_gp;
+
+    DWORD fg_pid = 0;
+    HWND fg_hwnd = GetForegroundWindow();
+    const bool focused = (fg_hwnd != NULL) && (GetWindowThreadProcessId(fg_hwnd, &fg_pid), fg_pid == GetCurrentProcessId());
+    const bool f7_down = focused && ((GetAsyncKeyState(VK_F7) & 0x8000) != 0);
+    const bool ins_down = focused && ((GetAsyncKeyState(VK_INSERT) & 0x8000) != 0);
+
+    static bool prev_f7_down = false;
+    static bool prev_ins_down = false;
+    const bool pressed_hotkey = (f7_down && !prev_f7_down) || (ins_down && !prev_ins_down);
+    prev_f7_down = f7_down;
+    prev_ins_down = ins_down;
+
+    if (pressed_hotkey)
+    {
+        if (cfg_auto_hide_in_game && in_gp && cfg_mod_menu_visible)
+        {
+            g_lazer_gameplay_menu_peek = !g_lazer_gameplay_menu_peek;
+        }
+        else
+        {
+            cfg_mod_menu_visible = !cfg_mod_menu_visible;
+            if (cfg_mod_menu_visible && in_gp)
+                g_lazer_gameplay_menu_peek = true;
+            ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+        }
+    }
+}
+
+bool is_lazer_menu_shown()
+{
+    return !lazer_hide_effectively_active();
+}
 
 static inline DWORD FindMessageLoopThread(DWORD processID) {
     DWORD threadID = 0;
@@ -43,14 +97,17 @@ LRESULT CALLBACK WndProc(int code, WPARAM wparam, LPARAM lparam)
 
     if (wparam == PM_REMOVE)
     {
-        if (ImGui_ImplWin32_WndProcHandler(message->hwnd, message->message, message->wParam, message->lParam))
+        const bool is_hide_key = (message->wParam == VK_F7 || message->wParam == VK_INSERT) &&
+                                 (message->message == WM_KEYDOWN || message->message == WM_SYSKEYDOWN ||
+                                  message->message == WM_KEYUP || message->message == WM_SYSKEYUP);
+        if (ImGui_ImplWin32_WndProcHandler(message->hwnd, message->message, message->wParam, message->lParam) || is_hide_key)
         {
             message->message = WM_NULL;
             return CallNextHookEx(oWndProc, code, wparam, lparam);
         }
     }
 
-    if (cfg_mod_menu_visible && message->message == WM_LBUTTONUP && !ImGui::IsAnyItemHovered() && !ImGui::IsAnyItemFocused() && !ImGui::IsAnyItemActive())
+    if (!lazer_hide_effectively_active() && message->message == WM_LBUTTONUP && !ImGui::IsAnyItemHovered() && !ImGui::IsAnyItemFocused() && !ImGui::IsAnyItemActive())
     {
         ImGuiIO &io = ImGui::GetIO();
         io.MouseDrawCursor = false;
@@ -149,7 +206,9 @@ inline void init_imgui_fonts()
 
 void init_ui(ID3D11Device* p_device, ID3D11DeviceContext* p_context)
 {
-    DWORD thread_id = FindMessageLoopThread(GetCurrentProcessId());
+    DWORD thread_id = g_hwnd ? GetWindowThreadProcessId(g_hwnd, nullptr) : 0;
+    if (thread_id == 0)
+        thread_id = FindMessageLoopThread(GetCurrentProcessId());
     if (thread_id == 0)
         FR_ERROR("FindMessageLoopThread failed");
     oWndProc = SetWindowsHookExA(WH_GETMESSAGE, &WndProc, GetModuleHandleA(nullptr), thread_id);
@@ -279,8 +338,11 @@ void update_ui()
 {
     static bool menu_open = false;
 
-    if (!cfg_mod_menu_visible)
+    if (lazer_hide_effectively_active())
+    {
+        menu_open = false;
         return;
+    }
 
     ImGui::PushFont(font);
 
@@ -296,7 +358,7 @@ void update_ui()
     if (ImGui::Button(menu_open ? "Tutup Menu" : "Buka Menu"))
         menu_open = !menu_open;
     ImGui::SameLine();
-    ImGui::TextDisabled("(F11: Hide)");
+    ImGui::TextDisabled("(F7 / Ins: Hide)");
 
     if (ar_setting.enabled || cs_setting.enabled || od_setting.enabled || dr_setting.enabled || cfg_timewarp_enabled || cfg_relax_lock || cfg_aimbot_lock || cfg_pp_counter_enabled)
     {
@@ -385,7 +447,7 @@ void update_ui()
         relax_found ? update_tab("Relax",  MenuTab::Relax, cfg_relax_lock)  : inactive_tab("Relax");
         aimbot_found ? update_tab("Aimbot", MenuTab::Aimbot, cfg_aimbot_lock) : inactive_tab("Aimbot");
         timewarp_found ? update_tab("Timewarp", MenuTab::Timewarp, cfg_timewarp_enabled) : inactive_tab("Timewarp");
-        false ? update_tab("Replay", MenuTab::Replay, cfg_replay_enabled) : inactive_tab("Replay", "Belum tersedia di build osu!lazer (khusus legacy)");
+        update_tab("Replay", MenuTab::Replay, cfg_replay_enabled || cfg_replay_mimic_style || g_replay_motion.is_recording());
 
         update_tab("Mods", MenuTab::Mods, cfg_flashlight_enabled || cfg_hidden_remover_enabled || cfg_score_multiplier_enabled);
         update_tab("Misc", MenuTab::Misc, cfg_drpc_enabled || cfg_pp_counter_enabled);
@@ -526,7 +588,11 @@ void update_ui()
             }
             draw_help_marker("Skala kecepatan: < 1.0 lebih lambat, 1.0 normal, > 1.0 lebih cepat.");
         }
-        if (selected_tab == MenuTab::Replay) {}
+        if (selected_tab == MenuTab::Replay)
+        {
+            draw_tab_subtitle("Deteksi & catat otomatis gerakan kursor replay orang (.frec/.csv), putar ulang di map sama, atau tiru gayanya di Aimbot.");
+            draw_replay_recorder_shared_ui(true);
+        }
         if (selected_tab == MenuTab::Mods)
         {
             draw_tab_subtitle("Opsi Mods belum tersedia pada build osu!lazer (khusus osu! legacy).");
@@ -559,6 +625,9 @@ void update_ui()
             }
             ImGui::PopItemWidth();
             draw_help_marker("Ukuran huruf seluruh menu Freedom (16px - 30px). Lebar menu otomatis menyesuaikan layar.");
+            if (ImGui::Checkbox("Auto-Hide Menu Saat Main", &cfg_auto_hide_in_game))
+                ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+            draw_help_marker("Otomatis menyembunyikan bar & menu Freedom saat mulai bermain lagu (muncul lagi saat Pause / keluar ke Menu).\nGunakan F7 atau Insert untuk hide/show manual tanpa bentrok Fullscreen (F11).");
             ImGui::Dummy(ImVec2(.0f, 10.f));
             if (ImGui::Button("Unload DLL"))
                 unload_dll();

@@ -1,6 +1,9 @@
 #include "lazer/features/timewarp.h"
+#include "lazer/sharp.h"
 #include "memory.h"
 #include "ui/debug_log.h"
+
+#include <cstring>
 
 #define INT64_BYTEA(i) \
     (uint8_t)(((i) & 0x00000000000000FFULL)), \
@@ -22,12 +25,29 @@ bool init_timewarp(uintptr_t base)
 
     cfg_timewarp_rate_lazer = cfg_timewarp_playback_rate / 100.0;
 
-    // FramedBeatmapClock.set_Rate(double value) -> Token 0x0600C476 (2026.1117.0-lazer)
+    uint32_t tok = find_method_token(base, "osu.Game.Beatmaps", "FramedBeatmapClock", "set_Rate", 1);
+    if (!tok)
+    {
+        FR_ERROR("timewarp: FramedBeatmapClock.set_Rate not found");
+        return false;
+    }
+
+    ManagedMethodInfo mi;
+    if (!read_managed_method(base, tok, &mi) ||
+        mi.code_size != 13 ||
+        mi.code[0] != 0x02 || mi.code[1] != 0x7B ||
+        mi.code[6] != 0x03 || mi.code[7] != 0x6F ||
+        mi.code[12] != 0x2A)
+    {
+        FR_ERROR("timewarp: unexpected FramedBeatmapClock.set_Rate IL shape (len=%u)", mi.code_size);
+        return false;
+    }
+
     // Tiny IL header: code_size = 39 -> (39 << 2) | 0x02 = 0x9E
     uint8_t methodBody[] = {
         0x9E,
         0x02,                                                       // ldarg.0
-        0x7B, 0x45, 0x5E, 0x00, 0x04,                               // ldfld finalClock
+        0x7B, mi.code[2], mi.code[3], mi.code[4], mi.code[5],       // ldfld decoupledTrack
         0x21, INT64_BYTEA((uintptr_t)&cfg_timewarp_enabled),        // ldc.i8 &cfg_timewarp_enabled
         0xE0,                                                       // conv.u
         0x47,                                                       // ldind.u1
@@ -37,11 +57,11 @@ bool init_timewarp(uintptr_t base)
         0x4F,                                                       // ldind.r8
         0x2B, 0x01,                                                 // br.s +1
         0x03,                                                       // ldarg.1
-        0x6F, 0xD7, 0x41, 0x00, 0x0A,                               // callvirt IAdjustableClock.set_Rate
+        0x6F, mi.code[8], mi.code[9], mi.code[10], mi.code[11],     // callvirt set_Rate
         0x2A                                                        // ret
     };
 
-    if (!patch_managed_method(base, 0x0600C476, methodBody, sizeof(methodBody), "timewarp"))
+    if (!patch_managed_method(base, tok, methodBody, sizeof(methodBody), "timewarp"))
         return false;
 
     timewarp_found = true;

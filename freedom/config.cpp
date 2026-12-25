@@ -1,4 +1,8 @@
 #include "ui/config.h"
+#include "features/replay_motion.h"
+#ifdef FR_LAZER
+#include "lazer/features/aimbot.h"
+#endif
 #include "stb_sprintf.h"
 
 int cfg_font_size = 30;
@@ -6,11 +10,19 @@ int cfg_spins_per_minute = 300;
 float cfg_spinner_radius = 22.0f;  // 14..65 pf (22 = tight pro pen-tablet spin)
 int cfg_spinner_direction = 0;     // 0: CCW (Counter-Clockwise), 1: CW (Clockwise)
 bool cfg_mod_menu_visible = true;
+bool cfg_auto_hide_in_game = true;
 float cfg_fraction_modifier = .5f;
 bool cfg_replay_enabled = false;
 bool cfg_replay_aim = true;
 bool cfg_replay_keys = true;
 bool cfg_replay_hardrock = false;
+bool cfg_replay_auto_record = true;
+bool cfg_replay_record_csv = true;
+bool cfg_replay_record_autoplay = false;
+float cfg_replay_rec_min_dist_pf = 0.08f;
+bool cfg_replay_mimic_style = false;
+float cfg_replay_mimic_blend = 75.0f;
+float cfg_replay_time_offset_ms = 0.0f;
 int cfg_relax_style = 'a'; // alternate
 bool cfg_score_multiplier_enabled = false;
 float cfg_score_multiplier_value = 1.f;
@@ -130,6 +142,7 @@ static void ConfigHandler_WriteAll(ImGuiContext *, ImGuiSettingsHandler *handler
     buf->appendf("od_lock=%d\n", (int)od_setting.enabled);
     buf->appendf("od_value=%.1f\n", od_setting.value);
     buf->appendf("visible=%d\n", cfg_mod_menu_visible);
+    buf->appendf("auto_hide_in_game=%d\n", (int)cfg_auto_hide_in_game);
     buf->appendf("font_size=%d\n", cfg_font_size);
     buf->appendf("relax=%d\n", cfg_relax_lock);
     buf->appendf("relax_style=%c\n", (char)cfg_relax_style);
@@ -171,6 +184,14 @@ static void ConfigHandler_WriteAll(ImGuiContext *, ImGuiSettingsHandler *handler
     buf->appendf("replay=%d\n", (int)cfg_replay_enabled);
     buf->appendf("replay_aim=%d\n", (int)cfg_replay_aim);
     buf->appendf("replay_keys=%d\n", (int)cfg_replay_keys);
+    buf->appendf("replay_hardrock=%d\n", (int)cfg_replay_hardrock);
+    buf->appendf("replay_auto_rec=%d\n", (int)cfg_replay_auto_record);
+    buf->appendf("replay_rec_csv=%d\n", (int)cfg_replay_record_csv);
+    buf->appendf("replay_rec_auto=%d\n", (int)cfg_replay_record_autoplay);
+    buf->appendf("replay_min_dist=%.2f\n", cfg_replay_rec_min_dist_pf);
+    buf->appendf("replay_mimic=%d\n", (int)cfg_replay_mimic_style);
+    buf->appendf("replay_mimic_blend=%.0f\n", cfg_replay_mimic_blend);
+    buf->appendf("replay_time_off=%.1f\n", cfg_replay_time_offset_ms);
     buf->appendf("sm_lock=%d\n", (int)cfg_score_multiplier_enabled);
     buf->appendf("sm_value=%.2f\n", cfg_score_multiplier_value);
     buf->appendf("drpc=%d\n", (int)cfg_drpc_enabled);
@@ -200,17 +221,19 @@ static void ConfigHandler_WriteAll(ImGuiContext *, ImGuiSettingsHandler *handler
 
 static void ConfigHandler_ReadLine(ImGuiContext *, ImGuiSettingsHandler *, void *, const char *line)
 {
-    int ar_lock_i, cs_lock_i, od_lock_i, mod_menu_visible_i, font_size_i,
+    int ar_lock_i, cs_lock_i, od_lock_i, mod_menu_visible_i, auto_hide_in_game_i, font_size_i,
         relax_lock_i, relax_check_pos_i, relax_alt_streams_i, relax_human_alt_i, relax_dominant_key_i,
         relax_hold_sliders_i, relax_key_sim_lazer_i, relax_nerve_drift_i, relax_imperfect_i, relax_miss_bias_i,
         aimbot_lock_i, aimbot_idle_wander_i, aimbot_idle_style_i, aimbot_device_i, aimbot_pivot_style_i, aimbot_pen_grip_i, aimbot_handedness_i, spins_per_minute_i, spinner_direction_i, drpc_enabled_i,
         hidden_remover_enabled_i, flashlight_enabled_i, timewarp_enabled_i,
-        jump_window_i, replay_i, replay_aim_i, replay_keys_i, score_multiplier_i,
+        jump_window_i, replay_i, replay_aim_i, replay_keys_i, replay_hr_i,
+        replay_auto_rec_i, replay_rec_csv_i, replay_rec_auto_i, replay_mimic_i, score_multiplier_i,
         show_debug_i, pp_counter_i, pp_details_i, pp_hud_theme_i, pp_show_map_stats_i, pp_show_acc_ur_i, pp_show_hits_i, pp_decimals_i, pp_only_i;
     float ar_value_f, cs_value_f, od_value_f, fraction_modifier_f, spinner_radius_f,
           aimbot_idle_rest_bias_f, aimbot_wander_speed_f, aimbot_arc_strength_f, aimbot_random_offset_f, aimbot_overshoot_f, relax_timing_spread_f,
           relax_timing_offset_f, relax_alt_singletap_bias_f, relax_alt_threshold_ms_f, relax_tap_hold_ms_f,
           relax_chance_100_f, relax_chance_50_f, relax_chance_miss_f, score_multiplier_value_f,
+          replay_min_dist_f, replay_mimic_blend_f, replay_time_off_f,
           pp_hud_x_f, pp_hud_y_f, pp_hud_scale_f, pp_hud_opacity_f;
     double timewarp_playback_rate_d;
     char relax_style_c, relax_lazer_left_c, relax_lazer_right_c;
@@ -221,6 +244,7 @@ static void ConfigHandler_ReadLine(ImGuiContext *, ImGuiSettingsHandler *, void 
     else if (sscanf(line, "od_lock=%d", &od_lock_i) == 1)                     od_setting.enabled = od_lock_i;
     else if (sscanf(line, "od_value=%f", &od_value_f) == 1)                   od_setting.value = od_value_f;
     else if (sscanf(line, "visible=%d", &mod_menu_visible_i) == 1)            cfg_mod_menu_visible = mod_menu_visible_i;
+    else if (sscanf(line, "auto_hide_in_game=%d", &auto_hide_in_game_i) == 1) cfg_auto_hide_in_game = auto_hide_in_game_i;
     else if (sscanf(line, "font_size=%d", &font_size_i) == 1)                 cfg_font_size = font_size_i;
     else if (sscanf(line, "relax=%d", &relax_lock_i) == 1)                    cfg_relax_lock = relax_lock_i;
     else if (sscanf(line, "relax_style=%c", &relax_style_c) == 1)             cfg_relax_style = (int)relax_style_c;
@@ -245,7 +269,7 @@ static void ConfigHandler_ReadLine(ImGuiContext *, ImGuiSettingsHandler *, void 
     else if (sscanf(line, "relax_miss_bias=%d", &relax_miss_bias_i) == 1) cfg_relax_miss_bias = ImClamp(relax_miss_bias_i, 0, 2);
     else if (sscanf(line, "aimbot=%d", &aimbot_lock_i) == 1)                  cfg_aimbot_lock = aimbot_lock_i;
     else if (sscanf(line, "aimbot_idle_wander=%d", &aimbot_idle_wander_i) == 1) cfg_aimbot_idle_wander = aimbot_idle_wander_i;
-    else if (sscanf(line, "aimbot_idle_style=%d", &aimbot_idle_style_i) == 1) cfg_aimbot_idle_style = ImClamp(aimbot_idle_style_i, 0, 2);
+    else if (sscanf(line, "aimbot_idle_style=%d", &aimbot_idle_style_i) == 1) cfg_aimbot_idle_style = ImClamp(aimbot_idle_style_i, 0, 3);
     else if (sscanf(line, "aimbot_idle_rest_bias=%f", &aimbot_idle_rest_bias_f) == 1) cfg_aimbot_idle_rest_bias = ImClamp(aimbot_idle_rest_bias_f, 0.0f, 100.0f);
     else if (sscanf(line, "aimbot_wander_speed=%f", &aimbot_wander_speed_f) == 1) cfg_aimbot_wander_speed = aimbot_wander_speed_f;
     else if (sscanf(line, "aimbot_arc_strength=%f", &aimbot_arc_strength_f) == 1) cfg_aimbot_arc_strength = aimbot_arc_strength_f;
@@ -262,6 +286,14 @@ static void ConfigHandler_ReadLine(ImGuiContext *, ImGuiSettingsHandler *, void 
     else if (sscanf(line, "replay=%d", &replay_i) == 1)                       cfg_replay_enabled = replay_i;
     else if (sscanf(line, "replay_aim=%d", &replay_aim_i) == 1)               cfg_replay_aim = replay_aim_i;
     else if (sscanf(line, "replay_keys=%d", &replay_keys_i) == 1)             cfg_replay_keys = replay_keys_i;
+    else if (sscanf(line, "replay_hardrock=%d", &replay_hr_i) == 1)           cfg_replay_hardrock = replay_hr_i;
+    else if (sscanf(line, "replay_auto_rec=%d", &replay_auto_rec_i) == 1)     cfg_replay_auto_record = replay_auto_rec_i;
+    else if (sscanf(line, "replay_rec_csv=%d", &replay_rec_csv_i) == 1)       cfg_replay_record_csv = replay_rec_csv_i;
+    else if (sscanf(line, "replay_rec_auto=%d", &replay_rec_auto_i) == 1)     cfg_replay_record_autoplay = replay_rec_auto_i;
+    else if (sscanf(line, "replay_min_dist=%f", &replay_min_dist_f) == 1)     cfg_replay_rec_min_dist_pf = ImClamp(replay_min_dist_f, 0.01f, 3.00f);
+    else if (sscanf(line, "replay_mimic=%d", &replay_mimic_i) == 1)           cfg_replay_mimic_style = replay_mimic_i;
+    else if (sscanf(line, "replay_mimic_blend=%f", &replay_mimic_blend_f) == 1) cfg_replay_mimic_blend = ImClamp(replay_mimic_blend_f, 0.0f, 100.0f);
+    else if (sscanf(line, "replay_time_off=%f", &replay_time_off_f) == 1)     cfg_replay_time_offset_ms = ImClamp(replay_time_off_f, -150.0f, 150.0f);
     else if (sscanf(line, "sm_lock=%d", &score_multiplier_i) == 1)            cfg_score_multiplier_enabled = score_multiplier_i;
     else if (sscanf(line, "sm_value=%f", &score_multiplier_value_f) == 1)     cfg_score_multiplier_value = score_multiplier_value_f;
     else if (sscanf(line, "drpc=%d", &drpc_enabled_i) == 1)  cfg_drpc_enabled = drpc_enabled_i;
@@ -364,11 +396,11 @@ void draw_aimbot_idle_settings_ui()
         return;
 
     ImGui::Dummy(ImVec2(0.0f, 0.5f));
-    const char *idle_styles[] = { "Adaptive (Auto)", "Always Move", "Tired / Rest" };
+    const char *idle_styles[] = { "Adaptive (Bot Mix)", "Always Move (Roam)", "Chill / Mostly Rest", "Playful (Jumps & Swirls)" };
     ImGui::PushItemWidth(ImGui::GetFontSize() * 13.5f);
-    if (ImGui::BeginCombo("Idle Style", idle_styles[ImClamp(cfg_aimbot_idle_style, 0, 2)]))
+    if (ImGui::BeginCombo("Idle Style", idle_styles[ImClamp(cfg_aimbot_idle_style, 0, 3)]))
     {
-        for (int i = 0; i < 3; i++)
+        for (int i = 0; i < 4; i++)
         {
             const bool is_selected = (cfg_aimbot_idle_style == i);
             if (ImGui::Selectable(idle_styles[i], is_selected))
@@ -382,7 +414,7 @@ void draw_aimbot_idle_settings_ui()
         ImGui::EndCombo();
     }
     ImGui::PopItemWidth();
-    draw_help_marker("Gaya gerak saat break:\n- Adaptive (Auto): gabung aliran halus, istirahat lelah & siap ke tengah (Rekomendasi)\n- Always Move: terus berputar halus tanpa berhenti\n- Tired / Rest: lebih sering melandai & diam istirahat");
+    draw_help_marker("Bot variasi gerak kursor saat intro/break/outro:\n- Adaptive (Bot Mix): gabung tur bebas, phantom jumps, swirl, orbit dinamis & istirahat alami (Rekomendasi)\n- Always Move (Roam): terus menjelajah & bergerak tanpa berhenti\n- Chill / Mostly Rest: lebih santai dengan banyak istirahat napas\n- Playful (Jumps & Swirls): aktif melompat & memutar pen secara spontan");
 
     ImGui::Dummy(ImVec2(0.0f, 0.5f));
     idle_slider_float("##aimbot_wander_speed", &cfg_aimbot_wander_speed, 150.0f, 950.0f, "Wander Speed: %.0f");
@@ -731,5 +763,194 @@ void draw_relax_shared_settings_ui(bool is_lazer, char *left_k, char *right_k)
         const float est_acc = p300 + (p100 / 3.0f) + (p50 / 6.0f);
         ImGui::TextColored(ImVec4(0.85f, 0.85f, 0.90f, 0.88f), "Est. Acc: ~%.1f%% (300: %.1f%%)", est_acc, p300);
         ImGui::Unindent(12.0f);
+    }
+}
+
+void draw_replay_recorder_shared_ui(bool is_lazer)
+{
+    g_replay_motion.init();
+    const ReplayMotionStatus st = g_replay_motion.get_status();
+
+    ImGui::TextColored(ImVec4(1.00f, 0.45f, 0.70f, 1.00f), "Replay Motion Recorder");
+    if (st.is_recording)
+    {
+        ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.55f, 1.00f),
+                           "Status: MEREKAM REPLAY LIVE (%u sampel gerak | %.1fs)",
+                           st.live_frames, st.live_duration_sec);
+        ImGui::TextWrapped("Beatmap: %s (+%s) | Kursor: (%.1f, %.1f) @ %.0f pf/s",
+                           st.live_beatmap[0] ? st.live_beatmap : "Unknown",
+                           st.live_mods[0] ? st.live_mods : "NoMod",
+                           st.live_last_pf_x, st.live_last_pf_y, st.live_speed_pf);
+    }
+    else
+    {
+        ImGui::TextColored(ImVec4(0.75f, 0.76f, 0.82f, 0.90f),
+                           "Status: Standby (tonton replay pemain lain untuk otomatis mencatat gerakan kursor)");
+    }
+
+    if (ImGui::Checkbox("Auto-Record Saat Nonton Replay", &cfg_replay_auto_record))
+        ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+    draw_help_marker("Otomatis mendeteksi saat kamu menonton replay orang dan mencatat setiap perpindahan kursor ke folder freedom_replays/.");
+
+    if (ImGui::Checkbox("Simpan Juga Salinan CSV", &cfg_replay_record_csv))
+        ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+    draw_help_marker("Selain file .frec untuk diputar/dianalisis, juga membuat file .csv (time_ms, pf_x, pf_y, speed, accel) yang bisa dibuka di Excel.");
+
+    if (is_lazer)
+    {
+        if (ImGui::Checkbox("Rekam Juga Mod Autoplay", &cfg_replay_record_autoplay))
+            ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+        draw_help_marker("Secara default hanya merekam saat membuka Replay pemain lain (ReplayPlayer). Centang ini jika ingin merekam gerakan Autoplay mod juga.");
+    }
+
+    idle_slider_float("##replay_min_dist", &cfg_replay_rec_min_dist_pf, 0.01f, 2.00f, "Min Gerak Catat: %.2f pf");
+    if (ImGui::IsItemDeactivatedAfterEdit())
+        ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+    draw_help_marker("Jarak perpindahan minimum (unit playfield 512x384) sebelum sampel dicatat. Nilai kecil (0.05 - 0.15) menangkap micro-shake halus.");
+
+    static char save_msg[280] = {0};
+    if (ImGui::Button("Simpan Rekaman Sekarang"))
+    {
+        char out_name[260] = {0};
+        if (g_replay_motion.save_current_or_loaded(cfg_replay_record_csv, out_name, sizeof(out_name)))
+            stbsp_snprintf(save_msg, sizeof(save_msg), "Tersimpan: %s", out_name);
+        else
+            stbsp_snprintf(save_msg, sizeof(save_msg), "Belum ada cukup sampel gerakan (< 4 frame).");
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Refresh Daftar"))
+        g_replay_motion.scan_saved_files();
+    if (save_msg[0] != '\0')
+        ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.90f, 1.0f), "%s", save_msg);
+
+    ImGui::Dummy(ImVec2(0.0f, 3.0f));
+    ImGui::Separator();
+    ImGui::TextColored(ImVec4(1.00f, 0.45f, 0.70f, 1.00f), "Arsip Rekaman & Profil Gaya (.frec)");
+    ImGui::TextColored(ImVec4(0.70f, 0.72f, 0.78f, 0.85f), "Folder: %s", g_replay_motion.get_storage_dir());
+
+    std::vector<SavedMotionEntry> files = g_replay_motion.get_saved_files_copy();
+    static int selected_idx = 0;
+    if (selected_idx >= (int)files.size())
+        selected_idx = (files.empty() ? 0 : (int)files.size() - 1);
+
+    if (files.empty())
+    {
+        ImGui::TextDisabled("Belum ada rekaman .frec tersimpan.");
+    }
+    else
+    {
+        const SavedMotionEntry &cur_entry = files[selected_idx];
+        char combo_preview[280] = {0};
+        stbsp_snprintf(combo_preview, sizeof(combo_preview), "%s (%u f | %.0fs)",
+                       cur_entry.filename, cur_entry.frame_count, cur_entry.duration_sec);
+        ImGui::SetNextItemWidth(265.0f);
+        if (ImGui::BeginCombo("##frec_list", combo_preview))
+        {
+            for (int i = 0; i < (int)files.size(); ++i)
+            {
+                char item_lbl[300] = {0};
+                stbsp_snprintf(item_lbl, sizeof(item_lbl), "%s [%u f | %.0f pf/s]##%d",
+                               files[i].filename, files[i].frame_count, files[i].avg_speed_pf, i);
+                const bool is_sel = (selected_idx == i);
+                if (ImGui::Selectable(item_lbl, is_sel))
+                    selected_idx = i;
+                if (is_sel)
+                    ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Muat"))
+        {
+            if (g_replay_motion.load_file(files[selected_idx].full_path))
+                stbsp_snprintf(save_msg, sizeof(save_msg), "Dimuat: %s", files[selected_idx].filename);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Hapus"))
+        {
+            if (g_replay_motion.delete_file(files[selected_idx].full_path))
+                stbsp_snprintf(save_msg, sizeof(save_msg), "Dihapus.");
+        }
+    }
+
+    if (st.has_loaded && st.loaded_profile.valid)
+    {
+        const MotionProfile &p = st.loaded_profile;
+        ImGui::TextWrapped("Aktif: %s (%s | +%s)",
+                           st.loaded_filename[0] ? st.loaded_filename : p.beatmap_name,
+                           p.source_name[0] ? p.source_name : "Replay",
+                           p.mods_name[0] ? p.mods_name : "NoMod");
+        ImGui::Text("Sampel: %u | Durasi: %.1fs | Speed Avg/Cruise/Peak: %.0f / %.0f / %.0f pf/s",
+                    p.sample_count, p.duration_sec, p.avg_speed_pf, p.cruise_speed_pf, p.peak_speed_pf);
+        ImGui::Text("Arc: %.2f | Overshoot Rate: %.0f%% (Mag %.2f) | Shake RMS: %.2f pf",
+                    p.avg_arc_ratio, p.overshoot_rate * 100.0f, p.avg_overshoot_ratio, p.micro_shake_rms_pf);
+        ImGui::TextColored(ImVec4(0.55f, 0.90f, 1.00f, 1.00f), "Deteksi Gaya: %s (%s)",
+                           p.suggested_device == 0 ? "Pen Tablet" : "Mouse",
+                           p.suggested_grip == 0 ? "Drag (Stabil)" : "Hover (Getar Halus)");
+    }
+
+    ImGui::Dummy(ImVec2(0.0f, 3.0f));
+    ImGui::Separator();
+    ImGui::TextColored(ImVec4(1.00f, 0.45f, 0.70f, 1.00f), "Gunakan Data Pergerakan Saat Bermain");
+
+    if (ImGui::Checkbox("Tiru Gaya Aimbot (Semua Beatmap)", &cfg_replay_mimic_style))
+        ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+    draw_help_marker("Menerapkan karakteristik gerak dari rekaman aktif (arc, overshoot, tempo speed, shake, tablet/mouse) ke Aimbot saat bermain beatmap mana pun.");
+
+    if (cfg_replay_mimic_style)
+    {
+        ImGui::Indent(12.0f);
+        idle_slider_float("##replay_mimic_blend", &cfg_replay_mimic_blend, 0.0f, 100.0f, "Mimic Blend: %.0f%%");
+        if (ImGui::IsItemDeactivatedAfterEdit())
+            ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+        draw_help_marker("Persentase campuran gaya replay terhadap setelan Aimbot manual (75% - 100% = sangat mirip pemain replay).");
+        ImGui::Unindent(12.0f);
+    }
+
+    if (is_lazer)
+    {
+        if (ImGui::Checkbox("Follow Recorded Path (Map Sama)", &cfg_replay_enabled))
+            ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+        draw_help_marker("Saat bermain map yang sama, kursor mengikuti jalur rekaman .frec aktif tepat sesuai waktu audio.");
+
+        if (cfg_replay_enabled)
+        {
+            ImGui::Indent(12.0f);
+#ifdef FR_LAZER
+            if (!st.has_loaded)
+            {
+                ImGui::TextColored(ImVec4(1.00f, 0.72f, 0.30f, 1.00f),
+                                   "Info: Belum ada .frec dimuat. Klik 'Muat' di atas atau masuk map yang sama (auto-muat).");
+            }
+            else
+            {
+                const char *st_lbl = (g_lazer_replay_path_state == 1) ? "Mengikuti Path"
+                                   : (g_lazer_replay_path_state == 3) ? "Clock di luar durasi .frec"
+                                   : (g_lazer_replay_path_state == 4) ? "Menunggu gameplay / unpause"
+                                   : "Siap";
+                ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.60f, 1.00f),
+                                   "Status Path: %s (Clock: %.0f ms)", st_lbl, g_lazer_clock_time_ms);
+            }
+#endif
+            if (ImGui::Checkbox("Aktifkan Gerakan Kursor##lazer_rp_aim", &cfg_replay_aim))
+                ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+            if (ImGui::Checkbox("Hardrock Flip Y##lazer_rp_hr", &cfg_replay_hardrock))
+                ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+            idle_slider_float("##replay_time_off", &cfg_replay_time_offset_ms, -150.0f, 150.0f, "Time Offset: %.0f ms");
+            if (ImGui::IsItemDeactivatedAfterEdit())
+                ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+            ImGui::Unindent(12.0f);
+        }
+    }
+    else
+    {
+        if (ImGui::Checkbox("Hardrock Flip Y##rec_hr", &cfg_replay_hardrock))
+            ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+        draw_help_marker("Balik sumbu vertikal Y jika replay dan gameplay berbeda mod HardRock.");
+
+        idle_slider_float("##replay_time_off_leg", &cfg_replay_time_offset_ms, -150.0f, 150.0f, "Time Offset: %.0f ms");
+        if (ImGui::IsItemDeactivatedAfterEdit())
+            ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+        draw_help_marker("Geser sinkronisasi waktu pemutaran rekaman .frec (+/- ms).");
     }
 }

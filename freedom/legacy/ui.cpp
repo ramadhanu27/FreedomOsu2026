@@ -1,4 +1,5 @@
 #include "ui/ui.h"
+#include "features/replay_motion.h"
 #include "pp_counter.h"
 #include "legacy/hitobject.h"
 #include "legacy/features/account_guard.h"
@@ -297,7 +298,7 @@ void update_ui()
 
     update_account_guard(ImGui::GetIO().IniFilename);
 
-    if (scene_is_game(current_scene_ptr) && is_playing(audio_time_ptr))
+    if (cfg_auto_hide_in_game && scene_is_game(current_scene_ptr) && is_playing(audio_time_ptr))
     {
         menu_open = false;
         return;
@@ -429,7 +430,7 @@ void update_ui()
         beatmap_onload_offset ? update_tab("Relax",  MenuTab::Relax, cfg_relax_lock)  : inactive_tab("Relax");
         beatmap_onload_offset ? update_tab("Aimbot", MenuTab::Aimbot, cfg_aimbot_lock) : inactive_tab("Aimbot");
         set_playback_rate_code_start ? update_tab("Timewarp", MenuTab::Timewarp, cfg_timewarp_enabled) : inactive_tab("Timewarp");
-        selected_replay_offset ? update_tab("Replay", MenuTab::Replay, cfg_replay_enabled) : inactive_tab("Replay");
+        update_tab("Replay", MenuTab::Replay, cfg_replay_enabled || cfg_replay_mimic_style || g_replay_motion.is_recording());
 
         update_tab("Mods", MenuTab::Mods, cfg_flashlight_enabled || cfg_hidden_remover_enabled || cfg_score_multiplier_enabled);
         update_tab("Misc", MenuTab::Misc, cfg_drpc_enabled || cfg_pp_counter_enabled);
@@ -558,29 +559,30 @@ void update_ui()
         }
         if (selected_tab == MenuTab::Replay)
         {
-            draw_tab_subtitle("Putar ulang data kursor dan/atau tombol dari file replay yang dipilih di osu!.");
+            draw_tab_subtitle("Catat otomatis gerakan kursor replay orang (.frec/.csv), putar ulang, atau tiru gayanya di Aimbot.");
+            draw_replay_recorder_shared_ui(false);
+
+            ImGui::Dummy(ImVec2(.0f, 4.f));
+            ImGui::Separator();
+            ImGui::TextColored(ImVec4(1.00f, 0.45f, 0.70f, 1.00f), "Playback Replay File & In-Game Preview");
             ImGui::TextWrapped("%s", current_replay.song_name_u8);
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Beatmap replay yang sedang terpilih");
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Beatmap replay in-game yang terpilih");
             ImGui::TextWrapped("%s - %.2f%% - %ux - %s", current_replay.author, current_replay.accuracy, current_replay.combo, current_replay.mods);
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Pemain, Akurasi, Combo, dan Mods replay");
             ImGui::Dummy(ImVec2(.0f, 2.f));
-            if (ImGui::Checkbox("Enable", &cfg_replay_enabled))
+            if (ImGui::Checkbox("Enable Replay Playback", &cfg_replay_enabled))
             {
                 cfg_replay_enabled ? enable_replay_hooks() : disable_replay_hooks();
                 ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
             }
-            draw_help_marker("Cara pakai: buka Replay Preview di dalam osu! terlebih dahulu agar data replay terbaca, lalu aktifkan Enable.");
-            ImGui::SameLine(ImGui::GetFontSize() * 10.f);
+            draw_help_marker("Jika ada file .frec aktif (tanpa membuka Replay Preview), akan memutar jalur .frec tersebut; atau gunakan Replay Preview in-game.");
             if (!cfg_replay_enabled)
                 ImGui::BeginDisabled();
-            if (ImGui::Checkbox("Hardrock", &cfg_replay_hardrock))         current_replay.toggle_hardrock();
-            draw_help_marker("Balik sumbu vertikal (Y) replay agar cocok antara mode Normal dan HardRock.");
-            ImGui::Dummy(ImVec2(.0f, 2.f));
             if (ImGui::Checkbox("Replay Aim", &cfg_replay_aim))            ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
             draw_help_marker("Gerakkan kursor mengikuti rekaman replay.");
             ImGui::SameLine(ImGui::GetFontSize() * 10.f);
             if (ImGui::Checkbox("Replay Keys", &cfg_replay_keys))          ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
-            draw_help_marker("Tekan tombol klik mengikuti rekaman replay.");
+            draw_help_marker("Tekan tombol klik mengikuti rekaman replay in-game.");
             if (!cfg_replay_enabled)
                 ImGui::EndDisabled();
         }
@@ -707,6 +709,9 @@ void update_ui()
             }
             ImGui::PopItemWidth();
             draw_help_marker("Ukuran huruf seluruh menu Freedom (16px - 30px). Lebar menu otomatis menyesuaikan layar.");
+            if (ImGui::Checkbox("Auto-Hide Menu Saat Main", &cfg_auto_hide_in_game))
+                ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+            draw_help_marker("Otomatis menyembunyikan bar & menu Freedom saat mulai bermain lagu (muncul lagi saat Pause / keluar ke Menu).");
             ImGui::Dummy(ImVec2(.0f, 8.f));
             if (ImGui::Button("Rescan Memory"))
             {
