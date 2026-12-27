@@ -1,4 +1,6 @@
 #include "lazer/scan.h"
+#include "lazer/features/bypass_auth.h"
+#include "lazer/features/verify_bypass.h"
 #include "lazer/features/replay_recorder.h"
 
 #define PATTERN_SCAN(out, signature, start) if (!out) out = pattern::find<signature>({ start, signature.size() })
@@ -107,6 +109,14 @@ void init_hooks()
             FR_ERROR("Init Relax failed");
         init_aimbot_lazer(osu_ruleset_dll_base);
         init_replay_recorder_lazer(osu_game_dll_base, osu_ruleset_dll_base);
+
+        uintptr_t osu_auth_dll_base = GetModuleBaseAddress(L"osu.Game.Auth.dll");
+        if (osu_auth_dll_base && !init_bypass_auth(osu_auth_dll_base))
+            FR_ERROR("Init Bypass Auth failed");
+        else if (!osu_auth_dll_base)
+            FR_ERROR("osu.Game.Auth.dll tidak ditemukan di memori");
+
+        verify_auth_bypass_patch();
     }
     else
         FR_ERROR("Failed to patch RVA boundcheck");
