@@ -9,6 +9,9 @@ int cfg_font_size = 30;
 int cfg_spins_per_minute = 300;
 float cfg_spinner_radius = 22.0f;  // 14..65 pf (22 = tight pro pen-tablet spin)
 int cfg_spinner_direction = 0;     // 0: CCW (Counter-Clockwise), 1: CW (Clockwise)
+int cfg_spinner_pattern = 1;       // 0: Classic Oval, 1: Multi-Axis Sphere (Gambar 6), 2: Orbital Precession
+float cfg_spinner_aspect = 0.36f;  // 0.25..0.90 (minor/major ellipse flatness)
+float cfg_spinner_imperfection = 65.0f; // 0..100% organic hand messiness
 bool cfg_mod_menu_visible = true;
 bool cfg_auto_hide_in_game = true;
 float cfg_fraction_modifier = .5f;
@@ -180,6 +183,9 @@ static void ConfigHandler_WriteAll(ImGuiContext *, ImGuiSettingsHandler *handler
     buf->appendf("spins_per_minute=%d\n", cfg_spins_per_minute);
     buf->appendf("spinner_radius=%.1f\n", cfg_spinner_radius);
     buf->appendf("spinner_direction=%d\n", cfg_spinner_direction);
+    buf->appendf("spinner_pattern=%d\n", cfg_spinner_pattern);
+    buf->appendf("spinner_aspect=%.2f\n", cfg_spinner_aspect);
+    buf->appendf("spinner_imperfection=%.0f\n", cfg_spinner_imperfection);
     buf->appendf("fraction_modifier=%.2f\n", cfg_fraction_modifier);
     buf->appendf("replay=%d\n", (int)cfg_replay_enabled);
     buf->appendf("replay_aim=%d\n", (int)cfg_replay_aim);
@@ -224,12 +230,12 @@ static void ConfigHandler_ReadLine(ImGuiContext *, ImGuiSettingsHandler *, void 
     int ar_lock_i, cs_lock_i, od_lock_i, mod_menu_visible_i, auto_hide_in_game_i, font_size_i,
         relax_lock_i, relax_check_pos_i, relax_alt_streams_i, relax_human_alt_i, relax_dominant_key_i,
         relax_hold_sliders_i, relax_key_sim_lazer_i, relax_nerve_drift_i, relax_imperfect_i, relax_miss_bias_i,
-        aimbot_lock_i, aimbot_idle_wander_i, aimbot_idle_style_i, aimbot_device_i, aimbot_pivot_style_i, aimbot_pen_grip_i, aimbot_handedness_i, spins_per_minute_i, spinner_direction_i, drpc_enabled_i,
+        aimbot_lock_i, aimbot_idle_wander_i, aimbot_idle_style_i, aimbot_device_i, aimbot_pivot_style_i, aimbot_pen_grip_i, aimbot_handedness_i, spins_per_minute_i, spinner_direction_i, spinner_pattern_i, drpc_enabled_i,
         hidden_remover_enabled_i, flashlight_enabled_i, timewarp_enabled_i,
         jump_window_i, replay_i, replay_aim_i, replay_keys_i, replay_hr_i,
         replay_auto_rec_i, replay_rec_csv_i, replay_rec_auto_i, replay_mimic_i, score_multiplier_i,
         show_debug_i, pp_counter_i, pp_details_i, pp_hud_theme_i, pp_show_map_stats_i, pp_show_acc_ur_i, pp_show_hits_i, pp_decimals_i, pp_only_i;
-    float ar_value_f, cs_value_f, od_value_f, fraction_modifier_f, spinner_radius_f,
+    float ar_value_f, cs_value_f, od_value_f, fraction_modifier_f, spinner_radius_f, spinner_aspect_f, spinner_imperfection_f,
           aimbot_idle_rest_bias_f, aimbot_wander_speed_f, aimbot_arc_strength_f, aimbot_random_offset_f, aimbot_overshoot_f, relax_timing_spread_f,
           relax_timing_offset_f, relax_alt_singletap_bias_f, relax_alt_threshold_ms_f, relax_tap_hold_ms_f,
           relax_chance_100_f, relax_chance_50_f, relax_chance_miss_f, score_multiplier_value_f,
@@ -282,6 +288,9 @@ static void ConfigHandler_ReadLine(ImGuiContext *, ImGuiSettingsHandler *, void 
     else if (sscanf(line, "spins_per_minute=%d", &spins_per_minute_i) == 1)   cfg_spins_per_minute = spins_per_minute_i;
     else if (sscanf(line, "spinner_radius=%f", &spinner_radius_f) == 1)       cfg_spinner_radius = ImClamp(spinner_radius_f, 14.0f, 65.0f);
     else if (sscanf(line, "spinner_direction=%d", &spinner_direction_i) == 1) cfg_spinner_direction = ImClamp(spinner_direction_i, 0, 1);
+    else if (sscanf(line, "spinner_pattern=%d", &spinner_pattern_i) == 1)     cfg_spinner_pattern = ImClamp(spinner_pattern_i, 0, 2);
+    else if (sscanf(line, "spinner_aspect=%f", &spinner_aspect_f) == 1)       cfg_spinner_aspect = ImClamp(spinner_aspect_f, 0.25f, 0.90f);
+    else if (sscanf(line, "spinner_imperfection=%f", &spinner_imperfection_f) == 1) cfg_spinner_imperfection = ImClamp(spinner_imperfection_f, 0.0f, 100.0f);
     else if (sscanf(line, "fraction_modifier=%f", &fraction_modifier_f) == 1) cfg_fraction_modifier = fraction_modifier_f;
     else if (sscanf(line, "replay=%d", &replay_i) == 1)                       cfg_replay_enabled = replay_i;
     else if (sscanf(line, "replay_aim=%d", &replay_aim_i) == 1)               cfg_replay_aim = replay_aim_i;
@@ -578,6 +587,46 @@ void draw_aimbot_spinner_settings_ui()
         }
         ImGui::PopItemWidth();
         draw_help_marker("Arah putaran spinner:\n- CCW: berlawanan jarum jam (umum dipakai pro player pen tablet tangan kanan)\n- CW: searah jarum jam");
+
+        ImGui::Dummy(ImVec2(0.0f, 0.5f));
+        const char *spin_patterns[] = {
+            "Classic Oval (Lama)",
+            "Multi-Axis Sphere (Gambar 6)",
+            "Orbital Precession (360 Halus)"
+        };
+        ImGui::PushItemWidth(ImGui::GetFontSize() * 13.5f);
+        if (ImGui::BeginCombo("Spin Pattern", spin_patterns[ImClamp(cfg_spinner_pattern, 0, 2)]))
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                const bool is_selected = (cfg_spinner_pattern == i);
+                if (ImGui::Selectable(spin_patterns[i], is_selected))
+                {
+                    cfg_spinner_pattern = i;
+                    ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+                }
+                if (is_selected)
+                    ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::PopItemWidth();
+        draw_help_marker("Pola lintasan spinner:\n- Classic Oval: oval pen tablet hampir bulat (lama)\n- Multi-Axis Sphere: bergantian halus melewati 4 bidang elips bola langit (U-S horizontal, Q-E diagonal, KLU-KLS curam, e-d hijau)\n- Orbital Precession: elips miring tipis yang sudutnya terus berputar 360 derajat");
+
+        if (cfg_spinner_pattern != 0)
+        {
+            ImGui::Dummy(ImVec2(0.0f, 0.5f));
+            idle_slider_float("##spinner_aspect", &cfg_spinner_aspect, 0.25f, 0.90f, "Ellipse Aspect: %.2f");
+            if (ImGui::IsItemDeactivatedAfterEdit())
+                ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+            draw_help_marker("Kelangsingan elips spinner (rasio minor/major):\n- 0.30 - 0.42: elips miring tipis seperti diagram bola langit (Rekomendasi)\n- 0.70 - 0.90: lebih bulat mendekati lingkaran");
+        }
+
+        ImGui::Dummy(ImVec2(0.0f, 0.5f));
+        idle_slider_float("##spinner_imperfection", &cfg_spinner_imperfection, 0.0f, 100.0f, "Spin Messiness: %.0f%%");
+        if (ImGui::IsItemDeactivatedAfterEdit())
+            ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+        draw_help_marker("Tingkat ketidakrapian / variasi organik putaran spinner:\n- 0%: rapi geometris\n- 55 - 75%: natural seperti tangan manusia (Rekomendasi)\n- 85 - 100%: sangat longgar & acak tiap putaran");
     }
 }
 
