@@ -83,7 +83,8 @@ inline float sample_imperfect_offset_ms(
     int err_bias_mode,
     float u_mag,
     float u_dir,
-    float next_gap_beatmap_ms)
+    float next_gap_beatmap_ms,
+    float timing_offset_bias_ms = 0.0f)
 {
     if (roll != RelaxJudgementRoll::Hit100 && roll != RelaxJudgementRoll::Hit50)
         return 0.0f;
@@ -103,14 +104,14 @@ inline float sample_imperfect_offset_ms(
     {
         min_mag = win.hit100_ms + 8.0f;
         max_mag = win.hit50_ms - 10.0f;
-        skewed = u_mag * 0.78f;
+        skewed = 0.15f + 0.70f * u_mag; // Spread cleanly inside the 50 window (avoid clumping near 100 edge)
     }
     if (max_mag < min_mag + 2.0f)
         max_mag = min_mag + 2.0f;
 
     const float mag = min_mag + (max_mag - min_mag) * ImClamp(skewed, 0.0f, 1.0f);
 
-    float early_prob = 0.60f;
+    float early_prob = ImClamp(0.60f - timing_offset_bias_ms * 0.02f, 0.14f, 0.86f);
     if (err_bias_mode == 1) early_prob = 0.86f;
     else if (err_bias_mode == 2) early_prob = 0.14f;
 

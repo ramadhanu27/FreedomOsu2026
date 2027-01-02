@@ -5,10 +5,10 @@
 #include <d3d9.h>
 #include <d3d11.h>
 
-#include "ui/font.h"
 #include "ui/config.h"
 #include "ui/debug_log.h"
 #include "ui/colors.h"
+#include "ui/ui_theme.h"
 
 #include "imgui.h"
 #ifdef FR_LAZER
@@ -37,7 +37,6 @@ enum class MenuTab
 
 extern char song_name_u8[256];
 
-LRESULT __stdcall WndProc(const HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam);
 #ifdef FR_LAZER
 void init_ui(ID3D11Device* p_device, ID3D11DeviceContext* p_context);
 #else

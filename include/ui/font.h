@@ -1,3 +1,5 @@
+#pragma once
+
 // Copyright (c) 2021, Rune Bjørnerås (https://github.com/rubjo)
 
 // This Font Software is licensed under the SIL Open Font License, Version 1.1.

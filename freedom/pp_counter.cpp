@@ -7,6 +7,16 @@
 #include "pp_counter.h"
 #include "ui/config.h"
 #include "ui/colors.h"
+#include "ui/ui_theme.h"
+
+#ifdef FR_LAZER
+extern bool is_lazer_menu_shown();
+static inline bool pp_is_menu_open() { return is_lazer_menu_shown(); }
+static const char *const PP_MENU_KEY = "F7/Ins";
+#else
+static inline bool pp_is_menu_open() { return cfg_mod_menu_visible; }
+static const char *const PP_MENU_KEY = "F11";
+#endif
 
 #include "imgui.h"
 #include "stb_sprintf.h"
@@ -562,8 +572,9 @@ void draw_pp_hud()
     const PpSnapshot &snap = cached_snap;
 
     const float dt = std::clamp(ImGui::GetIO().DeltaTime, 0.001f, 0.05f);
+    const bool menu_shown = pp_is_menu_open();
     const bool is_playing = snap.connected && (snap.state_number == 2);
-    const bool show_preview = cfg_mod_menu_visible && !is_playing;
+    const bool show_preview = menu_shown && !is_playing;
 
     static float anim_pp = 0.0f;
     static float anim_fc = 0.0f;
@@ -571,10 +582,10 @@ void draw_pp_hud()
     static float anim_vis = 0.0f;
     static float anim_fc_vis = 0.0f;
 
-    const float target_vis = (cfg_mod_menu_visible || is_playing) ? 1.0f : 0.0f;
+    const float target_vis = (menu_shown || is_playing) ? 1.0f : 0.0f;
     smooth_towards(anim_vis, target_vis, 12.0f, dt);
 
-    if (anim_vis < 0.01f && !cfg_mod_menu_visible)
+    if (anim_vis < 0.01f && !menu_shown)
         return;
 
     const double src_pp = is_playing ? snap.pp_current : (snap.pp_ss > 0.0 ? snap.pp_ss : 245.0);
@@ -629,7 +640,7 @@ void draw_pp_hud()
     const float handle_sz = std::clamp(18.0f * base_u, 14.0f, 26.0f);
 
     // Alt + Left-Drag (move) or Alt + Bottom-Right Corner Drag (resize) directly in gameplay.
-    if (!cfg_mod_menu_visible && disp.x > 100.0f && disp.y > 100.0f)
+    if (!menu_shown && disp.x > 100.0f && disp.y > 100.0f)
     {
         const ImVec2 mp = ImGui::GetIO().MousePos;
         const bool lmb_down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
@@ -702,7 +713,7 @@ void draw_pp_hud()
 
     // Lightweight cursor auto-fade during gameplay so the HUD never obstructs circles.
     float hover_alpha = 1.0f;
-    if (!cfg_mod_menu_visible && alt_drag_mode == 0 && has_hud_rect)
+    if (!menu_shown && alt_drag_mode == 0 && has_hud_rect)
     {
         const ImVec2 mp = ImGui::GetIO().MousePos;
         if (mp.x >= 0.0f && mp.y >= 0.0f)
@@ -744,7 +755,7 @@ void draw_pp_hud()
 
     ImGui::SetNextWindowSize(ImVec2(win_w, win_h), ImGuiCond_Always);
     ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground;
-    if (!cfg_mod_menu_visible)
+    if (!menu_shown)
         flags |= ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoMove;
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
@@ -761,7 +772,7 @@ void draw_pp_hud()
 
         bool drag_hovered = false;
         bool corner_hovered = false;
-        if (cfg_mod_menu_visible)
+        if (menu_shown)
         {
             const ImVec2 mp = ImGui::GetIO().MousePos;
             ImGui::SetCursorScreenPos(box_min);
@@ -843,7 +854,7 @@ void draw_pp_hud()
                 rounding);
         }
 
-        const bool interacting = cfg_mod_menu_visible || (alt_drag_mode != 0);
+        const bool interacting = menu_shown || (alt_drag_mode != 0);
         if (interacting)
         {
             dl->AddRect(
@@ -1026,11 +1037,11 @@ void draw_pp_hud()
 
 void draw_pp_settings_ui()
 {
-    ImGui::Text("PP Counter (InGame2 Minimalist / tosu)");
-    draw_help_marker("Desain ringan bergaya InGame2 by Dartandr (progress bar, 100/50/Miss/SB, live PP, & pil if-FC saat miss). Dioptimasi super ringan untuk CPU dual-core.");
+    char tip_buf[220];
     if (ImGui::Checkbox("Enable PP Counter##pp_enable", &cfg_pp_counter_enabled))
         ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
-    draw_help_marker("Tampilkan/sembunyikan PP Counter saat bermain (juga tampil sebagai pratinjau saat menu F11 dibuka).");
+    stbsp_snprintf(tip_buf, sizeof(tip_buf), "Tampilkan/sembunyikan PP Counter saat bermain (juga tampil sebagai pratinjau saat menu %s dibuka).", PP_MENU_KEY);
+    draw_help_marker(tip_buf);
     if (cfg_pp_counter_enabled)
     {
         if (ImGui::Checkbox("PP Only (Angka PP Saja)##pp_only", &cfg_pp_only))
@@ -1041,56 +1052,62 @@ void draw_pp_settings_ui()
             ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
         draw_help_marker("Tampilkan 1 angka desimal pada PP utama (mis. 245.4pp vs 245pp).");
 
+        const float fs = ImGui::GetFontSize();
+        const float reset_reserve = ImGui::CalcTextSize("Reset").x + fs * 4.0f;
         const char *theme_names[] = { "Dartandr Purple", "Sakura Pink", "Cyan Ice", "Emerald Mint" };
-        ImGui::PushItemWidth(ImGui::GetFontSize() * 12.0f);
-        if (ImGui::Combo("Theme##pp_theme", &cfg_pp_hud_theme, theme_names, 4))
-            ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+        ImGui::TextColored(ui_theme::text_secondary, "Theme");
         draw_help_marker("Pilih warna aksen progress bar & label 'pp' (default: Dartandr Purple).");
+        ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x);
+        if (ImGui::Combo("##pp_theme", &cfg_pp_hud_theme, theme_names, 4))
+            ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+        ImGui::PopItemWidth();
 
-        ImGui::SliderFloat("Scale##pp_scale", &cfg_pp_hud_scale, 0.55f, 2.20f, "%.2fx");
+        ImGui::PushItemWidth(get_scaled_item_width(reset_reserve));
+        ImGui::SliderFloat("##pp_scale", &cfg_pp_hud_scale, 0.55f, 2.20f, "Scale: %.2fx");
         if (ImGui::IsItemDeactivatedAfterEdit())
             ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
-        ImGui::SameLine();
-        if (ImGui::Button("Reset Scale##pp_reset_scale"))
+        ImGui::PopItemWidth();
+        ImGui::SameLine(0.0f, 4.0f);
+        if (ImGui::Button("Reset##pp_reset_scale"))
         {
             cfg_pp_hud_scale = 1.00f;
             ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
         }
-        draw_help_marker("Perbesar/perkecil ukuran kartu PP Counter (0.55x - 2.20x). Bisa juga tarik langsung pojok kanan-bawah kartu saat F11 atau tahan Alt.");
+        stbsp_snprintf(tip_buf, sizeof(tip_buf), "Perbesar/perkecil ukuran kartu PP Counter (0.55x - 2.20x). Bisa juga tarik langsung pojok kanan-bawah kartu saat %s atau tahan Alt.", PP_MENU_KEY);
+        draw_help_marker(tip_buf);
 
-        ImGui::SliderFloat("Opacity##pp_opacity", &cfg_pp_hud_opacity, 0.00f, 1.00f, "%.2f");
+        ImGui::PushItemWidth(get_scaled_item_width(reset_reserve));
+        ImGui::SliderFloat("##pp_opacity", &cfg_pp_hud_opacity, 0.00f, 1.00f, "Opacity: %.2f");
         if (ImGui::IsItemDeactivatedAfterEdit())
             ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
-        ImGui::SameLine();
-        if (ImGui::Button("Reset Pos##pp_reset_pos"))
+        ImGui::PopItemWidth();
+        ImGui::SameLine(0.0f, 4.0f);
+        if (ImGui::Button("Reset##pp_reset_pos"))
         {
             cfg_pp_hud_x = -1.0f;
             cfg_pp_hud_y = -1.0f;
             g_pp_reset_hud_pos = true;
             ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
         }
-        draw_help_marker("Transparansi latar kartu gelap (0.00 = tanpa latar/transparan penuh, 1.00 = pekat). Reset Pos mengembalikan posisi ke kiri atas.");
-        ImGui::PopItemWidth();
+        draw_help_marker("Transparansi latar kartu gelap (0.00 = tanpa latar/transparan penuh, 1.00 = pekat). Reset mengembalikan posisi ke kiri atas.");
 
-        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-        ImGui::TextWrapped("Cara geser & ubah ukuran: buka F11 (atau tahan Alt saat bermain) lalu geser kartu / tarik pojok kanan-bawah.");
+        ImGui::PushStyleColor(ImGuiCol_Text, ui_theme::text_disabled);
+        ImGui::TextWrapped("Geser/ubah ukuran: buka %s (atau tahan Alt saat bermain), lalu geser kartu / tarik pojok kanan-bawah.", PP_MENU_KEY);
         ImGui::PopStyleColor();
 
         PpSnapshot snap;
         get_pp_snapshot_copy(snap);
         if (snap.connected)
         {
-            ImGui::TextColored(LOG_OK, "tosu: Connected (127.0.0.1:24050)");
-            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            ImGui::TextColored(ui_theme::ok, "tosu: Connected (127.0.0.1:24050)");
+            ImGui::PushStyleColor(ImGuiCol_Text, ui_theme::text_secondary);
             ImGui::TextWrapped("Live: %.1f pp | If FC: %.0f pp | Hits: %d / %d / %d / SB %d",
                 snap.pp_current, snap.pp_fc, snap.hit_100, snap.hit_50, snap.misses, snap.slider_breaks);
             ImGui::PopStyleColor();
         }
         else
         {
-            ImGui::PushStyleColor(ImGuiCol_Text, SILVER);
-            ImGui::TextWrapped("tosu: Menunggu koneksi di 127.0.0.1:24050 (jalankan via injector atau tosu.exe)");
-            ImGui::PopStyleColor();
+            ImGui::TextColored(ui_theme::text_disabled, "tosu: Menunggu koneksi di 127.0.0.1:24050");
         }
     }
 }

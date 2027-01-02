@@ -5,6 +5,7 @@
 #include "features/idle_bot.h"
 #include "features/replay_motion.h"
 #include "features/spinner_orbit.h"
+#include "features/cursor_motion.h"
 #include "lazer/features/replay_recorder.h"
 #include "memory.h"
 #include "ui/debug_log.h"
@@ -218,6 +219,11 @@ static float lazer_spin_cur_x = 0.0f;
 static float lazer_spin_cur_y = 0.0f;
 static float lazer_spin_vx = 0.0f;
 static float lazer_spin_vy = 0.0f;
+static float lazer_spin_err_x = 0.0f;
+static float lazer_spin_err_y = 0.0f;
+static float lazer_spin_verr_x = 0.0f;
+static float lazer_spin_verr_y = 0.0f;
+static bool lazer_spin_err_init = false;
 static SpinnerOrbitState lazer_spin_orbit;
 
 static float trem_slow_x = 0.0f;
@@ -228,6 +234,8 @@ static float trem_fast_x = 0.0f;
 static float trem_fast_y = 0.0f;
 
 static IdleBotEngine lazer_idle_bot;
+static CursorMotionEngine lazer_motion;
+static CursorPhase lazer_phase = CursorPhase::Intro;
 static bool was_in_lazer_break = false;
 static double last_committed_obj_time = -100.0;
 static bool wander_init = false;
@@ -259,6 +267,14 @@ static inline float smootherstep_unit(float t)
     if (t <= 0.0f) return 0.0f;
     if (t >= 1.0f) return 1.0f;
     return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
+}
+
+static inline float wrap_2pi(float a)
+{
+    constexpr float TWO_PI = 6.28318530f;
+    a = fmodf(a, TWO_PI);
+    if (a < 0.0f) a += TWO_PI;
+    return a;
 }
 
 static inline float tablet_flick_ease(float t, bool keep_motion, float move_dur_s = 0.15f)
@@ -952,6 +968,8 @@ static void update_lazer_idle_wander(float w, float h, float dt)
     cur_vx = lazer_idle_bot.vel_x * scale;
     cur_vy = lazer_idle_bot.vel_y * scale;
     has_cur_vel = true;
+    lazer_motion.sync_with_vel(prev_bx, prev_by, cur_vx, cur_vy);
+    lazer_motion.phase = lazer_phase;
 
     float rtx = 0.0f, rty = 0.0f;
     const float idle_trem_amp = (lazer_idle_bot.mode == IdleBotMode::OrganicRest)
@@ -1004,55 +1022,64 @@ static void clamp_lazer_total_offset_px(float ox, float oy, float &tx, float &ty
 
 static void step_lazer_motion(float dt, float scale)
 {
-    const float prev_px = cur_x;
-    const float prev_py = cur_y;
-    // Cap single-frame wall-clock dt spike on ultra-short DT jumps so one lag frame cannot jump >50% of the chord
     const float step_dt = (move_duration > 0.0f && move_duration < 0.14f) ? ImMin(dt, 0.028f) : dt;
     move_elapsed += step_dt;
-    const float raw_t = ImClamp(move_elapsed / move_duration, 0.0f, 1.0f);
+    const float raw_t = ImClamp(move_elapsed / ImMax(move_duration, 0.008f), 0.0f, 1.0f);
+    const LazerMimicStyle eff = get_lazer_effective_style();
+    const bool is_mouse = eff.is_mouse;
+    const bool is_hover = eff.is_hover;
+    const bool is_arm = (cfg_aimbot_pivot_style != 0);
+    const CursorMotionParams safe_p = sanitize_cursor_params(
+        eff.arc_strength, eff.overshoot_pct, cfg_aimbot_random_offset * scale,
+        cur_radius_px, is_arm, is_mouse, is_hover, scale);
 
-    float nx_pos = 0.0f, ny_pos = 0.0f;
+    float ref_x = target_x, ref_y = target_y;
+    float ref_vx = 0.0f, ref_vy = 0.0f;
     float tx = 0.0f, ty = 0.0f;
     if (lazer_stream_active)
     {
-        const float t = raw_t;
-        const float t2 = t * t;
-        const float t3 = t2 * t;
-        const float h00 = 2.0f * t3 - 3.0f * t2 + 1.0f;
-        const float h10 = t3 - 2.0f * t2 + t;
-        const float h01 = -2.0f * t3 + 3.0f * t2;
-        const float h11 = t3 - t2;
-
+        // Keep C1 stream ribbon continuity while tracking smoothly through CursorMotionEngine
+        eval_hermite_stroke(
+            start_x, start_y, st_m0x, st_m0y,
+            target_x, target_y, st_m1x, st_m1y,
+            raw_t, 1.0f, move_duration,
+            ref_x, ref_y, ref_vx, ref_vy);
+        lazer_motion.step_track_reference(ref_x, ref_y, ref_vx, ref_vy, 38.0f, dt, safe_p.max_speed);
         step_lazer_tremor(dt, scale, 0.20f, tx, ty);
         clamp_lazer_total_offset_px(off_x, off_y, tx, ty);
-        nx_pos = h00 * start_x + h10 * st_m0x + h01 * target_x + h11 * st_m1x + tx;
-        ny_pos = h00 * start_y + h10 * st_m0y + h01 * target_y + h11 * st_m1y + ty;
     }
     else
     {
-        const float t = eval_human_time_curve(raw_t, lazer_in_motion || (move_duration < 0.12f), move_duration, path_curve_skew);
-        const float t2 = t * t;
-        const float t3 = t2 * t;
-        const float h00 = 2.0f * t3 - 3.0f * t2 + 1.0f;
-        const float h10 = t3 - 2.0f * t2 + t;
-        const float h01 = -2.0f * t3 + 3.0f * t2;
-        const float h11 = t3 - t2;
+        const bool keep_m = lazer_in_motion || (move_duration < 0.12f);
+        float s = 0.0f, ds_dt = 0.0f;
+        eval_human_quintic(raw_t, path_curve_skew, keep_m, s, ds_dt);
+        eval_hermite_stroke(
+            start_x, start_y, path_m0x, path_m0y,
+            target_x, target_y, path_m1x, path_m1y,
+            s, ds_dt, move_duration,
+            ref_x, ref_y, ref_vx, ref_vy);
+
         const float ov = overshoot_lobe(raw_t);
         const float bn = bounce_next_lobe(raw_t);
+        ref_x += ov_x * ov + bn_x * bn;
+        ref_y += ov_y * ov + bn_y * bn;
+
+        const float track_omega = (move_duration < 0.14f) ? 32.0f : (keep_m ? 25.0f : 22.0f);
+        lazer_motion.step_track_reference(ref_x, ref_y, ref_vx, ref_vy, track_omega, dt, safe_p.max_speed);
+
         step_lazer_tremor(dt, scale, 0.15f + 0.85f * smoothstep_unit(raw_t * raw_t), tx, ty);
         if (raw_t > 0.75f)
             clamp_lazer_total_offset_px(off_x, off_y, tx, ty);
-        nx_pos = h00 * start_x + h10 * path_m0x + h01 * target_x + h11 * path_m1x + ov_x * ov + bn_x * bn + tx;
-        ny_pos = h00 * start_y + h10 * path_m0y + h01 * target_y + h11 * path_m1y + ov_y * ov + bn_y * bn + ty;
     }
 
-    if (dt > 0.0005f)
-    {
-        cur_vx = (nx_pos - prev_px) / dt;
-        cur_vy = (ny_pos - prev_py) / dt;
-        has_cur_vel = true;
-    }
-    move_client_mouse(nx_pos, ny_pos);
+    cur_vx = lazer_motion.vel_x;
+    cur_vy = lazer_motion.vel_y;
+    has_cur_vel = true;
+    const float out_x = lazer_motion.pos_x + tx;
+    const float out_y = lazer_motion.pos_y + ty;
+    move_client_mouse(out_x, out_y);
+    cur_x = lazer_motion.pos_x;
+    cur_y = lazer_motion.pos_y;
 }
 
 bool is_lazer_gameplay_active()
@@ -1144,6 +1171,8 @@ void update_aimbot_lazer()
         lazer_spin_init = false;
         lazer_spin_approach_ready = false;
         active_play_sec = 0.0f;
+        lazer_motion.reset(CursorPhase::Intro);
+        lazer_phase = CursorPhase::Intro;
     }
     if (!snap_alive_now)
         g_lazer_resume_overlay_active = false;
@@ -1155,6 +1184,7 @@ void update_aimbot_lazer()
         has_slider = false;
     }
     if (has_spinner && (!std::isfinite(sp_cx) || !std::isfinite(sp_cy) || !std::isfinite(sp_time_off) ||
+                        (fabsf(sp_cx) < 4.0f && fabsf(sp_cy) < 4.0f) ||
                         sp_cx < -8192.0f || sp_cx > 16384.0f || sp_cy < -8192.0f || sp_cy > 16384.0f))
     {
         has_spinner = false;
@@ -1270,7 +1300,7 @@ void update_aimbot_lazer()
             const float eff_od = ImClamp(od_setting.value, 0.0f, 11.0f);
             const float gap_hint = is_stream_cadence ? 120.0f : -1.0f;
             const double imp_off = (double)sample_imperfect_offset_ms(
-                jroll, eff_od, cfg_relax_miss_bias, next_rand(), next_rand(), gap_hint);
+                jroll, eff_od, cfg_relax_miss_bias, next_rand(), next_rand(), gap_hint, cfg_relax_timing_offset);
             prev_relax_off_ms = imp_off;
             g_lazer_relax_offset_ms = imp_off;
         }
@@ -1285,6 +1315,9 @@ void update_aimbot_lazer()
             double raw_off = (double)(center_off + sym * half_ms);
             if (is_stream_cadence)
                 raw_off = prev_relax_off_ms * 0.30 + raw_off * 0.70;
+            const RelaxOdWindows safe_win = compute_osu_od_windows(od_setting.enabled ? od_setting.value : 8.5f);
+            const double max_50_safe = (double)(ImMax(safe_win.hit100_ms, safe_win.hit50_ms - 8.0f) * (float)r_rate);
+            raw_off = ImClamp(raw_off, -max_50_safe, max_50_safe);
             prev_relax_off_ms = raw_off;
             g_lazer_relax_offset_ms = raw_off;
         }
@@ -1316,7 +1349,7 @@ void update_aimbot_lazer()
         }
     }
 
-    if (!g_lazer_clock_running || g_lazer_resume_overlay_active || clock_paused || !aimbot_found || !want_cursor_control || !g_hwnd || ImGui::GetIO().WantCaptureMouse)
+    if (!g_lazer_clock_running || g_lazer_resume_overlay_active || clock_paused || !aimbot_found || !want_cursor_control || !g_hwnd || ImGui::GetIO().WantCaptureMouse || ImGui::GetIO().WantCaptureKeyboard)
     {
         g_lazer_replay_path_state = replay_path_wanted ? 4 : 0;
         g_lazer_aim_override = false;
@@ -1332,6 +1365,8 @@ void update_aimbot_lazer()
         prev_was_slider_or_spinner = false;
         prev_was_spinner_active = false;
         active_play_sec = 0.0f;
+        lazer_motion.reset(CursorPhase::Intro);
+        lazer_phase = CursorPhase::Intro;
         return;
     }
 
@@ -1339,6 +1374,9 @@ void update_aimbot_lazer()
     const float w = (disp.x > 100.0f) ? disp.x : 1280.0f;
     const float h = (disp.y > 100.0f) ? disp.y : 720.0f;
     const float scale = h / 480.0f;
+
+    if (has_spinner && (sp_cx < 4.0f || sp_cx > w - 4.0f || sp_cy < 4.0f || sp_cy > h - 4.0f))
+        has_spinner = false;
 
     if (has_tgt && std::isfinite(q0) && std::isfinite(q1) && std::isfinite(q6) && std::isfinite(q7))
     {
@@ -1370,6 +1408,11 @@ void update_aimbot_lazer()
             cur_y = h * 0.5f;
         }
         cur_init = true;
+        lazer_motion.sync(cur_x, cur_y);
+    }
+    else if (!lazer_motion.initialized)
+    {
+        lazer_motion.sync(cur_x, cur_y);
     }
 
     float dt = ImGui::GetIO().DeltaTime;
@@ -1520,7 +1563,11 @@ void update_aimbot_lazer()
         cur_vx = slider_vel_x;
         cur_vy = slider_vel_y;
         has_cur_vel = true;
+        lazer_motion.sync_with_vel(cur_x, cur_y, slider_vel_x, slider_vel_y);
+        lazer_phase = CursorPhase::Active;
         move_client_mouse(cur_x + tx, cur_y + ty);
+        cur_x = lazer_motion.pos_x;
+        cur_y = lazer_motion.pos_y;
         return;
     }
 
@@ -1544,26 +1591,31 @@ void update_aimbot_lazer()
         if (sp_time_off < 0.0)
         {
             lazer_spin_init = false;
-            if (!lazer_spin_approach_ready)
-            {
-                const float adx = cur_x - sp_cx;
-                const float ady = cur_y - sp_cy;
-                const float alen = sqrtf(adx * adx + ady * ady);
-                float entry_ang = (alen > 6.0f * scale) ? atan2f(ady, adx) : (next_rand() * TWO_PI);
-                // Aim smoothly slightly behind orbit tangent so spiral-in transitions naturally into spin direction
-                entry_ang -= spin_dir * 0.34f;
-                lazer_spin_approach_x = sp_cx + base_r_px * cosf(entry_ang);
-                lazer_spin_approach_y = sp_cy + base_r_px * sinf(entry_ang);
-                lazer_spin_approach_ready = true;
-            }
-            // Do not overwrite an earlier active circle right before the spinner
+            // Do not overwrite an earlier active circle right before the spinner, and only
+            // compute the approach entry point when spinner approach actually begins (never stale)
             if (!has_tgt || sp_time_off >= time_off)
             {
+                if (!lazer_spin_approach_ready || !prev_was_spinner_approach)
+                {
+                    const float adx = cur_x - sp_cx;
+                    const float ady = cur_y - sp_cy;
+                    const float alen = sqrtf(adx * adx + ady * ady);
+                    float entry_ang = (alen > 6.0f * scale) ? atan2f(ady, adx) : (next_rand() * TWO_PI);
+                    // Aim ahead in the spin direction (+spin_dir) so CCW approach curves CCW into orbit (never CW first)
+                    entry_ang += spin_dir * ((alen < base_r_px * 0.85f) ? 0.25f : 0.34f);
+                    lazer_spin_approach_x = sp_cx + base_r_px * cosf(entry_ang);
+                    lazer_spin_approach_y = sp_cy + base_r_px * sinf(entry_ang);
+                    lazer_spin_approach_ready = true;
+                }
                 has_tgt = true;
                 is_spinner_approach = true;
                 raw_tx = lazer_spin_approach_x;
                 raw_ty = lazer_spin_approach_y;
                 time_off = sp_time_off;
+            }
+            else
+            {
+                lazer_spin_approach_ready = false;
             }
         }
         else if (!(has_tgt && time_off < 0.0))
@@ -1581,25 +1633,29 @@ void update_aimbot_lazer()
             if (rate > 1.0)
                 omega_target *= (1.0f + ((float)rate - 1.0f) * 0.22f);
 
+            const float asp_cfg = ImClamp(cfg_spinner_aspect, 0.25f, 1.00f);
+            const float circle_stab = 1.0f - 0.65f * ImClamp((asp_cfg - 0.78f) / 0.22f, 0.0f, 1.0f);
+
             if (!lazer_spin_init)
             {
                 const float hand_x = (cfg_aimbot_handedness == 0) ? 1.0f : -1.0f;
-                lazer_spin_aspect_base = 0.75f + next_rand() * 0.14f;
+                lazer_spin_aspect_base = asp_cfg;
                 lazer_spin_tilt_base = (cfg_aimbot_handedness == 0)
                     ? (-0.70f + next_rand() * 0.42f)
                     : (0.28f + next_rand() * 0.42f);
                 lazer_spin_fast_axis = lazer_spin_tilt_base + (next_rand() - 0.5f) * 0.60f;
                 lazer_spin_ramp_dur = 0.28f + next_rand() * 0.12f;
 
-                lazer_spin_bias_x = hand_x * (0.18f + 0.16f * next_rand()) * base_r_px;
-                lazer_spin_bias_y = (next_rand() - 0.55f) * 0.28f * base_r_px;
-                lazer_spin_drift_x = lazer_spin_bias_x;
-                lazer_spin_drift_y = lazer_spin_bias_y;
-                lazer_spin_rad_drift_px = (next_rand() - 0.5f) * base_r_px * 0.14f;
+                // Roll bias targets but start all drifts at 0 so frame 0 aligns exactly to live cursor
+                lazer_spin_bias_x = hand_x * (0.14f + 0.14f * next_rand()) * base_r_px * circle_stab;
+                lazer_spin_bias_y = (next_rand() - 0.55f) * 0.24f * base_r_px * circle_stab;
+                lazer_spin_drift_x = 0.0f;
+                lazer_spin_drift_y = 0.0f;
+                lazer_spin_rad_drift_px = 0.0f;
                 lazer_spin_rpm_drift = 0.0f;
                 lazer_spin_tilt_drift = 0.0f;
-                lazer_spin_shape_p1_px = (next_rand() - 0.5f) * base_r_px * 0.08f;
-                lazer_spin_shape_p2_px = (next_rand() - 0.5f) * base_r_px * 0.08f;
+                lazer_spin_shape_p1_px = 0.0f;
+                lazer_spin_shape_p2_px = 0.0f;
 
                 float rdx = cur_x - sp_cx;
                 float rdy = cur_y - sp_cy;
@@ -1607,37 +1663,35 @@ void update_aimbot_lazer()
                 {
                     const float hand_sign = (cfg_aimbot_handedness == 0) ? 1.0f : -1.0f;
                     lazer_spin_orbit.reset_matching_cursor(
-                        cfg_spinner_pattern, rdx, rdy, base_r_px, cfg_spinner_aspect,
+                        cfg_spinner_pattern, rdx, rdy, base_r_px, asp_cfg,
                         scale, hand_sign, next_rand(), next_rand(),
                         lazer_spin_angle, lazer_spin_entry_r_px);
                     lazer_spin_cur_r_px = lazer_spin_entry_r_px;
                 }
                 else
                 {
-                    lazer_spin_orbit.reset(lazer_spin_tilt_base, cfg_spinner_aspect, next_rand(), next_rand());
-                    rdx = cur_x - (sp_cx + lazer_spin_drift_x);
-                    rdy = cur_y - (sp_cy + lazer_spin_drift_y);
+                    lazer_spin_orbit.reset(lazer_spin_tilt_base, asp_cfg, next_rand(), next_rand());
                     const float ct0 = cosf(lazer_spin_tilt_base);
                     const float st0 = sinf(lazer_spin_tilt_base);
                     const float loc_x = rdx * ct0 + rdy * st0;
-                    const float loc_y = (-rdx * st0 + rdy * ct0) / lazer_spin_aspect_base;
-                    lazer_spin_angle = (loc_x * loc_x + loc_y * loc_y > 9.0f * scale * scale) ? atan2f(loc_y, loc_x) : (next_rand() * TWO_PI);
+                    const float loc_y = (-rdx * st0 + rdy * ct0) / ImMax(lazer_spin_aspect_base, 0.25f);
+                    const float ellip_r = sqrtf(loc_x * loc_x + loc_y * loc_y);
+                    lazer_spin_angle = (ellip_r > 1.5f * scale) ? wrap_2pi(atan2f(loc_y, loc_x)) : (next_rand() * TWO_PI);
 
-                    const float actual_r_px_classic = sqrtf(rdx * rdx + rdy * rdy);
-                    lazer_spin_entry_r_px = ImClamp(actual_r_px_classic, 4.0f * scale, ImMax(base_r_px * 3.8f, 320.0f * scale));
+                    lazer_spin_entry_r_px = ImClamp(ellip_r, 4.0f * scale, ImMax(base_r_px * 3.8f, 320.0f * scale));
                     lazer_spin_cur_r_px = lazer_spin_entry_r_px;
                 }
 
-                // Smoothly capture incoming tangential speed into Spin Radius orbit (zero teleport/snap)
+                // Strictly align initial angular velocity to spin_dir (never spin CW first then flip CCW)
                 const float actual_r_px = sqrtf(rdx * rdx + rdy * rdy);
-
                 if (has_cur_vel && actual_r_px > 6.0f * scale)
                 {
-                    const float world_ang = atan2f(rdy, rdx);
-                    const float tx_u = -sinf(world_ang);
-                    const float ty_u = cosf(world_ang);
+                    const float r_inv = 1.0f / actual_r_px;
+                    const float tx_u = -rdy * r_inv; // +angle (CW) tangent in screen Y-down
+                    const float ty_u = rdx * r_inv;
                     const float tan_v = cur_vx * tx_u + cur_vy * ty_u;
-                    lazer_spin_entry_omega = ImClamp(tan_v / actual_r_px, -omega_target * 0.65f, omega_target * 0.90f);
+                    const float signed_omega = (tan_v / ImMax(actual_r_px, 12.0f * scale)) * spin_dir;
+                    lazer_spin_entry_omega = spin_dir * ImClamp(signed_omega, 0.12f * omega_target, 0.90f * omega_target);
                 }
                 else
                 {
@@ -1645,13 +1699,18 @@ void update_aimbot_lazer()
                 }
 
                 const float entry_dist_pf = fabsf(actual_r_px - base_r_px) / ImMax(scale, 0.2f);
-                lazer_spin_entry_dur = ImClamp(0.20f + entry_dist_pf / 520.0f, 0.20f, 0.48f);
+                lazer_spin_entry_dur = ImClamp(0.22f + entry_dist_pf / 500.0f, 0.22f, 0.50f);
 
                 lazer_spin_elapsed = 0.0f;
                 lazer_spin_entry_x = cur_x;
                 lazer_spin_entry_y = cur_y;
                 lazer_spin_cur_x = cur_x;
                 lazer_spin_cur_y = cur_y;
+                lazer_spin_err_x = 0.0f;
+                lazer_spin_err_y = 0.0f;
+                lazer_spin_verr_x = 0.0f;
+                lazer_spin_verr_y = 0.0f;
+                lazer_spin_err_init = false;
                 if (has_cur_vel)
                 {
                     const float max_entry_v = 1400.0f * ImMax(scale, 0.2f);
@@ -1659,6 +1718,21 @@ void update_aimbot_lazer()
                     const float ev_sc = (ev_len > max_entry_v && ev_len > 1.0e-4f) ? (max_entry_v / ev_len) : 1.0f;
                     lazer_spin_vx = cur_vx * ev_sc;
                     lazer_spin_vy = cur_vy * ev_sc;
+                    // Strip opposite-direction tangential inertia so frame 0 never sweeps CW before turning CCW
+                    if (actual_r_px > 6.0f * scale)
+                    {
+                        const float r_inv = 1.0f / actual_r_px;
+                        const float rx_u = rdx * r_inv;
+                        const float ry_u = rdy * r_inv;
+                        const float tx_u = -ry_u;
+                        const float ty_u = rx_u;
+                        const float vr = lazer_spin_vx * rx_u + lazer_spin_vy * ry_u;
+                        float vt = lazer_spin_vx * tx_u + lazer_spin_vy * ty_u;
+                        if (vt * spin_dir < 0.0f)
+                            vt = 0.0f;
+                        lazer_spin_vx = rx_u * vr + tx_u * vt;
+                        lazer_spin_vy = ry_u * vr + ty_u * vt;
+                    }
                 }
                 else
                 {
@@ -1669,6 +1743,7 @@ void update_aimbot_lazer()
             }
 
             lazer_spin_elapsed += dt;
+            const float spin_env = smootherstep_unit(lazer_spin_elapsed / 0.30f);
 
             auto step_ou = [dt](float &val, float mean, float theta, float sigma)
             {
@@ -1676,13 +1751,13 @@ void update_aimbot_lazer()
                 const float s = sigma * sqrtf(ImMax(0.0f, 1.0f - e * e));
                 val = mean + (val - mean) * e + next_rand_normal() * s;
             };
-            step_ou(lazer_spin_drift_x, lazer_spin_bias_x, 1.6f, base_r_px * 0.16f);
-            step_ou(lazer_spin_drift_y, lazer_spin_bias_y, 1.6f, base_r_px * 0.16f);
-            step_ou(lazer_spin_rad_drift_px, 0.0f, 2.4f, base_r_px * 0.13f);
-            step_ou(lazer_spin_tilt_drift, 0.0f, 1.5f, 0.15f);
+            step_ou(lazer_spin_drift_x, lazer_spin_bias_x, 1.6f, base_r_px * 0.16f * circle_stab);
+            step_ou(lazer_spin_drift_y, lazer_spin_bias_y, 1.6f, base_r_px * 0.16f * circle_stab);
+            step_ou(lazer_spin_rad_drift_px, 0.0f, 2.4f, base_r_px * 0.13f * circle_stab);
+            step_ou(lazer_spin_tilt_drift, 0.0f, 1.5f, 0.15f * circle_stab);
             step_ou(lazer_spin_rpm_drift, 0.0f, 2.0f, 0.065f);
-            step_ou(lazer_spin_shape_p1_px, 0.0f, 3.2f, base_r_px * 0.07f);
-            step_ou(lazer_spin_shape_p2_px, 0.0f, 3.2f, base_r_px * 0.07f);
+            step_ou(lazer_spin_shape_p1_px, 0.0f, 3.2f, base_r_px * 0.07f * circle_stab);
+            step_ou(lazer_spin_shape_p2_px, 0.0f, 3.2f, base_r_px * 0.07f * circle_stab);
 
             // Gradually converge effective radius from entry radial distance toward Spin Radius (and track live slider changes smoothly)
             if (lazer_spin_elapsed < lazer_spin_entry_dur)
@@ -1695,24 +1770,30 @@ void update_aimbot_lazer()
                 lazer_spin_cur_r_px += (base_r_px - lazer_spin_cur_r_px) * (1.0f - expf(-9.5f * dt));
             }
 
-            const float rx = ImMax(12.5f * scale, lazer_spin_cur_r_px + lazer_spin_rad_drift_px);
-            const float ry = ImClamp(rx * lazer_spin_aspect_base, 12.0f * scale, rx * 0.96f);
+            const float sp_mess = ImClamp(cfg_spinner_imperfection / 100.0f, 0.0f, 1.0f);
+            const float r_floor = (lazer_spin_elapsed < 0.28f) ? (4.0f * scale) : (12.5f * scale);
+            const float min_ry = (lazer_spin_elapsed < 0.28f) ? (3.0f * scale) : (6.0f * scale);
+            const float eff_rad_drift = lazer_spin_rad_drift_px * spin_env * sp_mess;
+            const float rx = ImMax(r_floor, lazer_spin_cur_r_px + eff_rad_drift);
+            const float ry = ImClamp(rx * asp_cfg, min_ry, rx);
 
-            const float max_center_off = 0.46f * ImMin(rx, ry);
-            const float c_len = sqrtf(lazer_spin_drift_x * lazer_spin_drift_x + lazer_spin_drift_y * lazer_spin_drift_y);
+            float eff_dx = lazer_spin_drift_x * spin_env * sp_mess;
+            float eff_dy = lazer_spin_drift_y * spin_env * sp_mess;
+            const float max_center_off = 0.46f * ImMin(rx, ry) * circle_stab;
+            const float c_len = sqrtf(eff_dx * eff_dx + eff_dy * eff_dy);
             if (c_len > max_center_off && c_len > 1.0e-4f)
             {
                 const float sc = max_center_off / c_len;
-                lazer_spin_drift_x *= sc;
-                lazer_spin_drift_y *= sc;
+                eff_dx *= sc;
+                eff_dy *= sc;
             }
 
             const float drift_scale_r = ImMax(lazer_spin_cur_r_px, 14.0f * scale);
             float local_r_mod = 1.0f + (lazer_spin_shape_p1_px * cosf(2.0f * lazer_spin_angle + 0.5f) +
                                         lazer_spin_shape_p2_px * sinf(3.0f * lazer_spin_angle - 0.8f)) / drift_scale_r;
             local_r_mod = ImClamp(local_r_mod, 0.86f, 1.14f);
+            const float eff_r_mod = 1.0f + (local_r_mod - 1.0f) * spin_env * sp_mess;
 
-            const float sp_mess = ImClamp(cfg_spinner_imperfection / 100.0f, 0.0f, 1.0f);
             const float spin_ramp_total = ImMax(lazer_spin_ramp_dur, lazer_spin_entry_dur * 0.85f);
             const float ramp_frac = smootherstep_unit(lazer_spin_elapsed / spin_ramp_total);
             const float peak_settle = (lazer_spin_elapsed > spin_ramp_total)
@@ -1721,8 +1802,10 @@ void update_aimbot_lazer()
             const float fatigue = (lazer_spin_elapsed > 2.2f)
                 ? (1.0f - ImClamp((lazer_spin_elapsed - 2.2f) * 0.025f, 0.0f, 0.08f))
                 : 1.0f;
-            const float wrist_rhythm = 1.0f + (0.11f + 0.14f * sp_mess) * cosf(lazer_spin_angle - lazer_spin_fast_axis);
-            const float full_omega = spin_dir * omega_target * peak_settle * fatigue * wrist_rhythm * ImClamp(1.0f + lazer_spin_rpm_drift, 0.86f, 1.14f);
+            const float wrist_rhythm = 1.0f + (0.06f + 0.12f * sp_mess * circle_stab) * cosf(lazer_spin_angle - lazer_spin_fast_axis);
+            // Scale angular speed while spiraling in from far away so linear speed stays natural & never lags across center
+            const float r_speed_scale = ImClamp(base_r_px / ImMax(lazer_spin_cur_r_px, base_r_px), 0.30f, 1.0f);
+            const float full_omega = spin_dir * omega_target * r_speed_scale * peak_settle * fatigue * wrist_rhythm * ImClamp(1.0f + lazer_spin_rpm_drift * sp_mess, 0.86f, 1.14f);
             const float omega_cur = lazer_spin_entry_omega + (full_omega - lazer_spin_entry_omega) * ramp_frac;
 
             float orbit_x = sp_cx;
@@ -1737,12 +1820,12 @@ void update_aimbot_lazer()
                     dt,
                     sp_cx,
                     sp_cy,
-                    lazer_spin_cur_r_px + lazer_spin_rad_drift_px * (0.25f + 0.75f * sp_mess),
-                    cfg_spinner_aspect,
+                    lazer_spin_cur_r_px + eff_rad_drift * (0.25f + 0.75f * sp_mess),
+                    asp_cfg,
                     lazer_spin_angle,
                     omega_cur,
                     spin_dir,
-                    1.0f + (local_r_mod - 1.0f) * (0.30f + 0.70f * sp_mess),
+                    eff_r_mod,
                     scale,
                     hand_sign,
                     next_rand(),
@@ -1754,47 +1837,48 @@ void update_aimbot_lazer()
             }
             else
             {
-                const float tilt = lazer_spin_tilt_base + lazer_spin_tilt_drift;
+                const float tilt = lazer_spin_tilt_base + lazer_spin_tilt_drift * spin_env * sp_mess;
                 const float ct = cosf(tilt);
                 const float st = sinf(tilt);
-                const float lx = rx * local_r_mod * cosf(lazer_spin_angle);
-                const float ly = ry * local_r_mod * sinf(lazer_spin_angle);
+                const float ca = cosf(lazer_spin_angle);
+                const float sa = sinf(lazer_spin_angle);
+                const float lx = rx * eff_r_mod * ca;
+                const float ly = ry * eff_r_mod * sa;
 
-                const float dlx = -rx * sinf(lazer_spin_angle);
-                const float dly = ry * cosf(lazer_spin_angle);
+                const float dlx = -rx * eff_r_mod * sa;
+                const float dly = ry * eff_r_mod * ca;
                 orbit_vx = (dlx * ct - dly * st) * omega_cur;
                 orbit_vy = (dlx * st + dly * ct) * omega_cur;
 
-                orbit_x = sp_cx + lazer_spin_drift_x + (lx * ct - ly * st);
-                orbit_y = sp_cy + lazer_spin_drift_y + (lx * st + ly * ct);
+                orbit_x = sp_cx + eff_dx + (lx * ct - ly * st);
+                orbit_y = sp_cy + eff_dy + (lx * st + ly * ct);
             }
 
-            // Soft critically damped capture onto the orbit (4 substeps) eliminates entry snap/yank
-            const float cap_omega = (lazer_spin_elapsed < 0.30f) ? 13.5f : 16.5f;
-            const float cap_zeta = 1.0f;
-            const float cap_sub_dt = dt * 0.25f;
-            const float max_entry_v = 1100.0f * ImMax(scale, 0.2f);
-            for (int s = 0; s < 4; ++s)
+            // Exact analytical critically damped residual spring: zero steady-state lag, exact radius, immune to dt spikes
+            if (!lazer_spin_err_init)
             {
-                const float ax = cap_omega * cap_omega * (orbit_x - lazer_spin_cur_x) - 2.0f * cap_zeta * cap_omega * (lazer_spin_vx - orbit_vx);
-                const float ay = cap_omega * cap_omega * (orbit_y - lazer_spin_cur_y) - 2.0f * cap_zeta * cap_omega * (lazer_spin_vy - orbit_vy);
-                lazer_spin_vx += ax * cap_sub_dt;
-                lazer_spin_vy += ay * cap_sub_dt;
-                if (lazer_spin_elapsed < 0.28f)
-                {
-                    const float vm = sqrtf(lazer_spin_vx * lazer_spin_vx + lazer_spin_vy * lazer_spin_vy);
-                    if (vm > max_entry_v && vm > 1.0e-4f)
-                    {
-                        lazer_spin_vx *= max_entry_v / vm;
-                        lazer_spin_vy *= max_entry_v / vm;
-                    }
-                }
-                lazer_spin_cur_x += lazer_spin_vx * cap_sub_dt;
-                lazer_spin_cur_y += lazer_spin_vy * cap_sub_dt;
+                lazer_spin_err_x = lazer_spin_cur_x - orbit_x;
+                lazer_spin_err_y = lazer_spin_cur_y - orbit_y;
+                // Keep initial velocity strictly aligned with orbit on frame 0 if residual would push backward
+                lazer_spin_verr_x = lazer_spin_vx - orbit_vx;
+                lazer_spin_verr_y = lazer_spin_vy - orbit_vy;
+                lazer_spin_err_init = true;
             }
+            const float cap_omega = (lazer_spin_elapsed < 0.30f) ? 14.0f : 18.0f;
+            const float e_dt = expf(-cap_omega * dt);
+            const float c1x = lazer_spin_verr_x + cap_omega * lazer_spin_err_x;
+            const float c1y = lazer_spin_verr_y + cap_omega * lazer_spin_err_y;
+            lazer_spin_err_x = (lazer_spin_err_x + c1x * dt) * e_dt;
+            lazer_spin_err_y = (lazer_spin_err_y + c1y * dt) * e_dt;
+            lazer_spin_verr_x = (lazer_spin_verr_x - cap_omega * c1x * dt) * e_dt;
+            lazer_spin_verr_y = (lazer_spin_verr_y - cap_omega * c1y * dt) * e_dt;
+            lazer_spin_cur_x = orbit_x + lazer_spin_err_x;
+            lazer_spin_cur_y = orbit_y + lazer_spin_err_y;
+            lazer_spin_vx = orbit_vx + lazer_spin_verr_x;
+            lazer_spin_vy = orbit_vy + lazer_spin_verr_y;
 
             float tx = 0.0f, ty = 0.0f;
-            step_lazer_tremor(dt, scale, 0.38f + 0.55f * sp_mess, tx, ty);
+            step_lazer_tremor(dt, scale, (0.38f + 0.55f * sp_mess) * circle_stab, tx, ty);
             const float out_x = lazer_spin_cur_x + tx;
             const float out_y = lazer_spin_cur_y + ty;
             prev_tx = out_x;
@@ -1802,13 +1886,11 @@ void update_aimbot_lazer()
             cur_vx = lazer_spin_vx;
             cur_vy = lazer_spin_vy;
             has_cur_vel = true;
+            lazer_motion.sync_with_vel(lazer_spin_cur_x, lazer_spin_cur_y, lazer_spin_vx, lazer_spin_vy);
+            lazer_phase = CursorPhase::Active;
             move_client_mouse(out_x, out_y);
 
-            lazer_spin_angle += omega_cur * dt;
-            if (lazer_spin_angle >= TWO_PI)
-                lazer_spin_angle -= TWO_PI;
-            else if (lazer_spin_angle < 0.0f)
-                lazer_spin_angle += TWO_PI;
+            lazer_spin_angle = wrap_2pi(lazer_spin_angle + omega_cur * dt);
             return;
         }
         else
@@ -1822,9 +1904,10 @@ void update_aimbot_lazer()
         lazer_spin_approach_ready = false;
     }
 
+    const double rate = get_lazer_effective_rate();
     if (!has_tgt)
     {
-        // Finish in-flight flick cleanly across brief update-thread frame gaps before considering idle wander
+        // Finish in-flight flick cleanly across brief update-thread frame gaps before classifying pause/break
         if (move_duration > 0.0f && move_elapsed < move_duration && (now - last_committed_obj_time) <= 0.28)
         {
             step_lazer_motion(dt, scale);
@@ -1835,31 +1918,55 @@ void update_aimbot_lazer()
         lazer_stream_active = false;
         has_prev_chord = false;
         prev_was_slider_or_spinner = false;
-        if (exited_spinner)
+        if (exited_spinner && cfg_aimbot_idle_wander)
             last_committed_obj_time = -100.0;
+        else if (exited_spinner)
+            last_committed_obj_time = now;
 
-        // Run idle wander smoothly during map intro (before circle #1), breaks, and immediately after spinner finishes
         const bool snap_alive = (now - last_snap_change_time) <= 0.25;
-        const bool break_ready = (last_committed_obj_time < 0.0) || ((now - last_committed_obj_time) > 0.55);
-        if (cfg_aimbot_idle_wander && snap_alive && (break_ready || exited_spinner))
+        const bool is_intro = (last_committed_obj_time < 0.0);
+        const double gap_ms = is_intro ? 1e9 : ((now - last_committed_obj_time) * 1000.0);
+        const CursorPhase p = classify_cursor_phase(is_intro, gap_ms, rate);
+        lazer_phase = p;
+
+        if (cfg_aimbot_idle_wander && snap_alive && (p == CursorPhase::Intro || p == CursorPhase::Break || exited_spinner))
         {
             was_in_lazer_break = true;
             if (disp.x > 100.0f && disp.y > 100.0f)
                 update_lazer_idle_wander(disp.x, disp.y, dt);
         }
-        else if (cfg_aimbot_idle_wander && snap_alive && !break_ready)
+        else if (snap_alive && p == CursorPhase::ShortPause)
         {
-            coast_lazer_idle_tremor(disp.x, disp.y, dt, scale);
+            lazer_motion.step_short_pause(dt, disp.x * 0.06f, disp.x * 0.94f, disp.y * 0.06f, disp.y * 0.94f);
+            cur_vx = lazer_motion.vel_x;
+            cur_vy = lazer_motion.vel_y;
+            has_cur_vel = (cur_vx * cur_vx + cur_vy * cur_vy) > 4.0f;
+            if (has_cur_vel || cfg_aimbot_idle_wander)
+            {
+                if (cfg_aimbot_idle_wander)
+                    coast_lazer_idle_tremor(disp.x, disp.y, dt, scale);
+                else
+                {
+                    move_client_mouse(lazer_motion.pos_x, lazer_motion.pos_y);
+                    cur_x = lazer_motion.pos_x;
+                    cur_y = lazer_motion.pos_y;
+                }
+            }
+            else
+            {
+                lazer_motion.step_hold_stable(cur_x, cur_y, CursorPhase::ShortPause);
+                wander_init = false;
+                was_in_lazer_break = false;
+                g_lazer_aim_override = false;
+            }
         }
         else
         {
+            lazer_motion.step_hold_stable(cur_x, cur_y, p);
             has_cur_vel = false;
             wander_init = false;
             was_in_lazer_break = false;
-            if (!snap_alive)
-                g_lazer_aim_override = false;
-            else if (!cfg_aimbot_idle_wander && (last_committed_obj_time < 0.0 || (now - last_committed_obj_time) >= 0.35))
-                g_lazer_aim_override = false;
+            g_lazer_aim_override = false;
         }
         return;
     }
@@ -1867,7 +1974,6 @@ void update_aimbot_lazer()
     const bool is_mouse = (cfg_aimbot_device != 0);
     const bool is_hover = (!is_mouse && cfg_aimbot_pen_grip != 0);
     const bool is_arm = (cfg_aimbot_pivot_style != 0);
-    const double rate = get_lazer_effective_rate();
 
     if (prev_was_slider_or_spinner)
     {
@@ -1886,32 +1992,72 @@ void update_aimbot_lazer()
         if (prev_was_spinner_active)
         {
             prev_was_spinner_active = false;
-            last_committed_obj_time = -100.0;
-            was_in_lazer_break = true;
+            if (cfg_aimbot_idle_wander)
+                last_committed_obj_time = -100.0;
+            else
+                last_committed_obj_time = now;
         }
-        const bool can_wander_now = was_in_lazer_break || (last_committed_obj_time < 0.0) || ((now - last_committed_obj_time) > 0.55);
-        if (cfg_aimbot_idle_wander && can_wander_now && disp.x > 100.0f && disp.y > 100.0f)
+        const bool is_intro = (last_committed_obj_time < 0.0);
+        const double gap_ms = is_intro ? 1e9 : ((now - last_committed_obj_time) * 1000.0);
+        const CursorPhase p = classify_cursor_phase(is_intro, gap_ms, rate);
+        lazer_phase = p;
+
+        if (cfg_aimbot_idle_wander && (was_in_lazer_break || p == CursorPhase::Intro || p == CursorPhase::Break) && disp.x > 100.0f && disp.y > 100.0f)
         {
             was_in_lazer_break = true;
             update_lazer_idle_wander(disp.x, disp.y, dt);
         }
-        else if (cfg_aimbot_idle_wander)
+        else if (p == CursorPhase::ShortPause)
         {
-            coast_lazer_idle_tremor(disp.x, disp.y, dt, scale);
+            lazer_motion.step_short_pause(dt, disp.x * 0.06f, disp.x * 0.94f, disp.y * 0.06f, disp.y * 0.94f);
+            cur_vx = lazer_motion.vel_x;
+            cur_vy = lazer_motion.vel_y;
+            has_cur_vel = (cur_vx * cur_vx + cur_vy * cur_vy) > 4.0f;
+            if (cfg_aimbot_idle_wander)
+                coast_lazer_idle_tremor(disp.x, disp.y, dt, scale);
+            else if (has_cur_vel)
+            {
+                move_client_mouse(lazer_motion.pos_x, lazer_motion.pos_y);
+                cur_x = lazer_motion.pos_x;
+                cur_y = lazer_motion.pos_y;
+            }
+            else
+            {
+                lazer_motion.step_hold_stable(cur_x, cur_y, CursorPhase::ShortPause);
+                g_lazer_aim_override = false;
+            }
+        }
+        else
+        {
+            lazer_motion.step_hold_stable(cur_x, cur_y, p);
+            has_cur_vel = false;
+            g_lazer_aim_override = false;
         }
         return;
     }
 
-    if (prev_was_spinner_active)
-    {
-        // Damp high rotational exit velocity so post-spinner slow/medium jumps never whip
-        cur_vx *= 0.35f;
-        cur_vy *= 0.35f;
-    }
+    const bool entered_from_spinner = prev_was_spinner_active;
     prev_was_spinner_active = false;
     last_committed_obj_time = now;
     const bool entered_from_break = was_in_lazer_break;
     was_in_lazer_break = false;
+    lazer_phase = CursorPhase::Active;
+    if (entered_from_spinner)
+    {
+        // Strip opposing rotational velocity so post-spinner jumps never whip backwards
+        lazer_motion.damp_velocity_toward(raw_tx - cur_x, raw_ty - cur_y, 0.35f, 0.18f, 650.0f * scale);
+        cur_vx = lazer_motion.vel_x;
+        cur_vy = lazer_motion.vel_y;
+        has_cur_vel = (cur_vx * cur_vx + cur_vy * cur_vy) > 16.0f;
+    }
+    else if (entered_from_break)
+    {
+        // Neutralize arbitrary Idle Wander swirl/jump velocity opposing the first circle
+        lazer_motion.damp_velocity_toward(raw_tx - cur_x, raw_ty - cur_y, 0.22f, 0.14f, 450.0f * scale);
+        cur_vx = lazer_motion.vel_x;
+        cur_vy = lazer_motion.vel_y;
+        has_cur_vel = (cur_vx * cur_vx + cur_vy * cur_vy) > 16.0f;
+    }
     if (has_tgt)
     {
         wander_init = false;
@@ -1928,7 +2074,11 @@ void update_aimbot_lazer()
         start_x = cur_x;
         start_y = cur_y;
 
-        const float safe_off_px = cur_radius_px * 0.70f;
+        const LazerMimicStyle eff_init = get_lazer_effective_style();
+        const CursorMotionParams safe_init = sanitize_cursor_params(
+            eff_init.arc_strength, eff_init.overshoot_pct, cfg_aimbot_random_offset * scale,
+            cur_radius_px, is_arm, eff_init.is_mouse, eff_init.is_hover, scale);
+        const float safe_off_px = safe_init.safe_offset_max;
         const float dx0 = raw_tx - start_x;
         const float dy0 = raw_ty - start_y;
         const float d0 = std::sqrt(dx0 * dx0 + dy0 * dy0);
@@ -1954,7 +2104,7 @@ void update_aimbot_lazer()
             {
                 const float st_dt = ImClamp(tgt_dt, 0.03f, 0.20f);
                 lazer_stream_drift_phase += st_dt * 3.8f;
-                const float max_off = ImMin(cfg_aimbot_random_offset * scale * 0.45f, cur_radius_px * 0.45f);
+                const float max_off = ImMin(safe_off_px * 0.65f, cur_radius_px * 0.42f);
                 const float drift_x = max_off * 0.55f * (0.65f * sinf(lazer_stream_drift_phase) + 0.35f * cosf(lazer_stream_drift_phase * 1.63f));
                 const float drift_y = max_off * 0.55f * (0.65f * cosf(lazer_stream_drift_phase * 0.87f + 0.9f) + 0.35f * sinf(lazer_stream_drift_phase * 1.41f));
                 const float blend = 1.0f - expf(-6.0f * st_dt);
@@ -1964,11 +2114,11 @@ void update_aimbot_lazer()
             else
             {
                 constexpr float TWO_PI = 6.2831853f;
-                const float max_off = ImMin(cfg_aimbot_random_offset * scale, safe_off_px);
+                const float max_off = safe_off_px;
                 float a = next_rand() * TWO_PI;
                 float r = (0.25f + 0.75f * std::sqrt(next_rand())) * max_off;
-                off_x = 0.35f * off_x + 0.65f * (r * cosf(a));
-                off_y = 0.35f * off_y + 0.65f * (r * sinf(a));
+                off_x = 0.45f * off_x + 0.55f * (r * cosf(a));
+                off_y = 0.45f * off_y + 0.55f * (r * sinf(a));
             }
         }
         else
@@ -2034,14 +2184,10 @@ void update_aimbot_lazer()
         path_curve_skew = (next_rand() - 0.5f) * 0.20f;
         const float dist_pf = dist / ImMax(scale, 0.2f);
 
-        const double early_imperfect_ms = (cfg_relax_lock && g_lazer_relax_offset_ms < -15.0 && g_lazer_relax_offset_ms > -350.0)
-            ? (-g_lazer_relax_offset_ms / ImMax(rate, 0.4))
-            : 0.0;
-
         if (lazer_stream_active)
         {
-            // Keep units consistent: early_imperfect_ms is in real ms, so convert back to audio ms before subtracting from -time_off
-            float stream_left = (float)((-time_off - (3.0 + early_imperfect_ms * 0.85) * rate) / (1000.0 * rate));
+            // Keep aimbot stream timing completely decoupled from Relax Humanize Accuracy
+            float stream_left = (float)((-time_off - 3.0 * rate) / (1000.0 * rate));
             const float min_stream_dur = (dist_pf > 30.0f) ? ImClamp(dist_pf / 2800.0f, 0.028f, 0.10f) : 0.028f;
             const float eff_stream_min = (stream_left >= 0.028f) ? ImMin(min_stream_dur, stream_left) : 0.028f;
             move_duration = ImClamp(stream_left, eff_stream_min, 0.18f);
@@ -2090,17 +2236,15 @@ void update_aimbot_lazer()
             const float base_fitts = eff.is_mouse ? (0.048f + 0.035f * fitts_id) : (eff.is_hover ? (0.044f + 0.032f * fitts_id) : (0.050f + 0.036f * fitts_id));
             // Keep real-time movement law identical across DT (1.5x), NoMod (1.0x), and HT (0.75x)
             const float ballistic = ImClamp(base_fitts * get_lazer_pace_scale() * eff.pace_mul * (0.93f + 0.14f * next_rand()), 0.045f, 0.26f);
-            const double margin_ms = (early_imperfect_ms > 0.0)
-                ? ImMax(10.0, (early_imperfect_ms + 8.0) * rate)
-                : (8.0 * rate);
+            const double margin_ms = 8.0 * rate;
             const float min_human_dur = (dist_pf > 24.0f) ? ImClamp(dist_pf / 2450.0f, 0.048f, 0.24f) : 0.032f;
             float time_left = (float)((-time_off - margin_ms) / (1000.0 * rate));
             if (time_left < 0.028f) time_left = 0.028f;
             // On tight DT jumps, allow move_duration to finish on time instead of forcing min_human_dur > time_left
             const float eff_min_dur = ImMin(min_human_dur, time_left);
 
-            // Uniform continuous fill (~97% of real remaining time) reproduces DT's non-stopping flow at every tempo
-            const float continuous_dur = (time_left > 0.03f) ? (time_left * 0.97f) : time_left;
+            // Minimum-jerk continuous fill (~94% of real remaining time) keeps smooth non-stopping flow at every tempo
+            const float continuous_dur = (time_left > 0.03f) ? (time_left * 0.94f) : time_left;
             const float desired = is_spinner_approach
                 ? ImClamp(time_left * 0.92f, 0.14f, 1.05f)
                 : ImMax(continuous_dur, ballistic);
@@ -2165,10 +2309,10 @@ void update_aimbot_lazer()
                         const float radial_align = (rx / r_len) * nx + (ry / r_len) * ny;
                         const float pivot_div = is_arm ? (13.0f * ImMax(r_len, 420.0f * scale)) : (7.2f * ImMax(r_len, 240.0f * scale));
                         const float geom_bow = (dist / pivot_div) * radial_align;
-                        const float organic_var = (next_rand() - 0.5f) * (is_arm ? 0.022f : 0.036f);
-                        const float pivot_mul = (is_arm ? 0.72f : 1.18f) * (eff.is_mouse ? 0.72f : 1.0f);
-                        const float max_bow = is_arm ? 0.060f : 0.105f;
-                        const float bow_ratio = ImClamp((geom_bow * pivot_mul + organic_var) * (eff.arc_strength / 0.12f), -max_bow, max_bow);
+                        const float organic_var = (next_rand() - 0.5f) * (is_arm ? 0.018f : 0.028f);
+                        const float pivot_mul = (is_arm ? 0.72f : 1.08f) * (eff.is_mouse ? 0.72f : 1.0f);
+                        const float max_bow = safe_init.safe_bow_ratio;
+                        const float bow_ratio = ImClamp((geom_bow * pivot_mul + organic_var) * (max_bow / 0.082f), -max_bow, max_bow);
                         ctrl_x = nx * (dist * bow_ratio);
                         ctrl_y = ny * (dist * bow_ratio);
                     }
@@ -2215,15 +2359,14 @@ void update_aimbot_lazer()
                 clamp_vec_len(path_m0x, path_m0y, max_tan_len);
                 clamp_vec_len(path_m1x, path_m1y, max_tan_len);
 
-                const float ov_cfg = ImClamp(eff.overshoot_pct / 100.0f, 0.0f, 1.0f);
+                const float ov_cfg = safe_init.safe_overshoot_gain;
                 // Scale overshoot by actual real cursor speed (pf/s) so DT and NoMod behave identically at the same speed
                 const float cur_spd_pf = (move_duration > 0.02f) ? (dist_pf / move_duration) : 0.0f;
-                const float fast_flick_scale = ImClamp((cur_spd_pf - 650.0f) / 700.0f, 0.0f, 1.0f);
-                if (!is_spinner_approach && ov_cfg > 0.01f && fast_flick_scale > 0.05f && dist_pf > 82.0f)
+                const float fast_flick_scale = ImClamp((cur_spd_pf - 700.0f) / 720.0f, 0.0f, 1.0f);
+                if (!is_spinner_approach && ov_cfg > 0.01f && fast_flick_scale > 0.05f && dist_pf > 88.0f)
                 {
-                    const float dist_w = ImClamp((dist_pf - 82.0f) / 210.0f, 0.0f, 1.0f);
-                    const float grip_b = eff.is_mouse ? 0.74f : (eff.is_hover ? 1.16f : 0.84f);
-                    const float ov_mag = ImMin(dist * (0.022f + 0.042f * ov_cfg) * dist_w * grip_b * fast_flick_scale * (0.75f + 0.50f * next_rand()), 14.0f * scale);
+                    const float dist_w = ImClamp((dist_pf - 88.0f) / 210.0f, 0.0f, 1.0f);
+                    const float ov_mag = ImMin(dist * (0.018f + 0.036f * ov_cfg) * dist_w * fast_flick_scale * (0.75f + 0.50f * next_rand()), safe_init.safe_overshoot_max);
                     const float lat_err = (next_rand() - 0.5f) * 0.28f;
                     ov_x = (ux + nx * lat_err) * ov_mag;
                     ov_y = (uy + ny * lat_err) * ov_mag;
@@ -2257,33 +2400,19 @@ void update_aimbot_lazer()
     else
     {
         lazer_settled_sec += dt;
-        // Decay velocity gently instead of wiping to zero on short NoMod pauses
-        const float vel_decay = expf(-3.5f * dt);
-        cur_vx *= vel_decay;
-        cur_vy *= vel_decay;
         if (lazer_settled_sec > 0.26f)
-        {
             lazer_stream_active = false;
-            cur_vx = 0.0f;
-            cur_vy = 0.0f;
-            has_cur_vel = false;
-        }
+        const float safe_max_spd = 3600.0f * ImMax(scale, 0.2f);
+        lazer_motion.step_settle(target_x, target_y, 20.0f, dt, safe_max_spd);
+        cur_vx = lazer_motion.vel_x;
+        cur_vy = lazer_motion.vel_y;
+        has_cur_vel = (cur_vx * cur_vx + cur_vy * cur_vy) > 4.0f;
+
         float hx = 0.0f, hy = 0.0f;
-        step_lazer_tremor(dt, scale, 1.0f, hx, hy);
+        step_lazer_tremor(dt, scale, 0.85f, hx, hy);
         clamp_lazer_total_offset_px(off_x, off_y, hx, hy);
-        // Blend settled offset gently with per-frame speed ceiling instead of snapping
-        const float goal_sx = target_x + hx;
-        const float goal_sy = target_y + hy;
-        const float smooth_a = 1.0f - expf(-30.0f * dt);
-        float sdx = (goal_sx - cur_x) * smooth_a;
-        float sdy = (goal_sy - cur_y) * smooth_a;
-        const float max_step = 480.0f * ImMax(scale, 0.2f) * dt;
-        const float step_len = sqrtf(sdx * sdx + sdy * sdy);
-        if (step_len > max_step && step_len > 1.0e-4f)
-        {
-            sdx *= max_step / step_len;
-            sdy *= max_step / step_len;
-        }
-        move_client_mouse(cur_x + sdx, cur_y + sdy);
+        move_client_mouse(lazer_motion.pos_x + hx, lazer_motion.pos_y + hy);
+        cur_x = lazer_motion.pos_x;
+        cur_y = lazer_motion.pos_y;
     }
 }

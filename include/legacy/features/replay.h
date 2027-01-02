@@ -15,6 +15,7 @@ extern Hook<Detour32> SelectedReplayHook;
 void init_replay();
 
 void update_replay();
+void replay_release_keys();
 void update_replay_recorder_legacy();
 void shutdown_replay_recorder_legacy();
 void replay_on_beatmap_load();

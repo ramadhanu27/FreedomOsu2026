@@ -105,5 +105,6 @@ void draw_tab_subtitle(const char *desc);
 void draw_aimbot_idle_settings_ui();
 void draw_aimbot_tablet_settings_ui();
 void draw_aimbot_spinner_settings_ui();
+void draw_aimbot_natural_preset_button();
 void draw_relax_shared_settings_ui(bool is_lazer, char *left_k, char *right_k);
 void draw_replay_recorder_shared_ui(bool is_lazer);

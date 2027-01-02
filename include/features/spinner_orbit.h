@@ -103,8 +103,17 @@ struct SpinnerOrbitState
     {
         constexpr float PI = 3.14159265f;
         constexpr float TWO_PI = 6.28318530f;
-        while (a > PI) a -= TWO_PI;
-        while (a < -PI) a += TWO_PI;
+        a = std::fmod(a, TWO_PI);
+        if (a > PI) a -= TWO_PI;
+        if (a < -PI) a += TWO_PI;
+        return a;
+    }
+
+    static inline float wrap_2pi(float a)
+    {
+        constexpr float TWO_PI = 6.28318530f;
+        a = std::fmod(a, TWO_PI);
+        if (a < 0.0f) a += TWO_PI;
         return a;
     }
 
@@ -247,10 +256,12 @@ struct SpinnerOrbitState
         if (pattern == 2)
             prec_phase = 0.0f;
 
-        const float asp_clamped = std::clamp(base_aspect, 0.25f, 0.90f);
+        const float asp_clamped = std::clamp(base_aspect, 0.25f, 1.00f);
+        const float init_osc = (asp_clamped >= 0.98f) ? 1.0f : 0.92f;
+        const float init_plane_mul = (asp_clamped >= 0.98f) ? 1.0f : get_plane(best_plane).aspect_mul;
         const float init_asp = (pattern == 2)
-            ? std::clamp(asp_clamped * 0.92f, 0.24f, 0.92f)
-            : std::clamp(asp_clamped * get_plane(best_plane).aspect_mul, 0.24f, 0.92f);
+            ? std::clamp(asp_clamped * init_osc, 0.24f, 1.00f)
+            : std::clamp(asp_clamped * init_plane_mul, 0.24f, 1.00f);
 
         const float ct = std::cos(init_tilt);
         const float st = std::sin(init_tilt);
@@ -260,8 +271,8 @@ struct SpinnerOrbitState
 
         cur_tilt = init_tilt;
         cur_aspect = init_asp;
-        out_angle = (ellip_r > 3.0f * min_scale) ? std::atan2(loc_y, loc_x) : (rand01_a * 6.28318530f);
-        out_entry_r = std::clamp(ellip_r, 12.5f * min_scale, (std::max)(base_r * 3.8f, 320.0f * min_scale));
+        out_angle = (ellip_r > 1.5f * min_scale) ? std::atan2(loc_y, loc_x) : (rand01_a * 6.28318530f);
+        out_entry_r = std::clamp(ellip_r, 4.0f * min_scale, (std::max)(base_r * 3.8f, 320.0f * min_scale));
     }
 
     // Evaluates position + exact analytical tangent velocity for Multi-Axis Sphere (pattern=1)
@@ -290,10 +301,15 @@ struct SpinnerOrbitState
         orbit_elapsed += dt;
         const float mess_raw = std::clamp(imperfection_pct / 100.0f, 0.0f, 1.0f);
         // Fade imperfection smoothly in from 0 over first 0.28s so frame 0 matches cursor cleanly
-        const float mess = mess_raw * smootherstep01(orbit_elapsed / 0.28f);
-        const float aspect_clamped = std::clamp(base_aspect, 0.25f, 0.90f);
-        const float min_ry = 6.0f * (std::max)(scale, 0.01f);
-        const float base_rx = (std::max)(12.5f * (std::max)(scale, 0.01f), rx_in);
+        const float env_in = smootherstep01(orbit_elapsed / 0.28f);
+        const float aspect_clamped = std::clamp(base_aspect, 0.25f, 1.00f);
+        // Keep high-aspect circular orbits genuinely stable without erratic center/radius wobble
+        const float circle_stab = 1.0f - 0.65f * std::clamp((aspect_clamped - 0.78f) / 0.22f, 0.0f, 1.0f);
+        const float mess = mess_raw * env_in * circle_stab;
+        const float min_scale = (std::max)(scale, 0.01f);
+        const float r_floor = (orbit_elapsed < 0.28f) ? (4.0f * min_scale) : (12.5f * min_scale);
+        const float min_ry = (orbit_elapsed < 0.28f) ? (3.0f * min_scale) : (6.0f * min_scale);
+        const float base_rx = (std::max)(r_floor, rx_in);
 
         // Step organic OU wobble & per-loop asymmetric harmonic distortion
         step_ou(ou_cx,   1.8f, 0.14f * mess, dt);
@@ -322,36 +338,43 @@ struct SpinnerOrbitState
 
         float use_angle = angle;
         float use_omega = omega;
+        const float omega_mag = std::fabs(omega);
+        const float max_tilt_rate = (std::max)(0.25f, omega_mag * 0.35f);
         if (pattern == 2)
         {
-            // Orbital Precession with organic rate & shape breathing (no sterile spirograph)
+            // Orbital Precession strictly locked to spin_dir so rotation never reverses at startup or low RPM
             prec_phase += dt;
-            const float prec_rate = spin_dir * (1.36f * (0.88f + 0.22f * std::sin(prec_phase * 1.15f)) + ou_prec);
-            prec_tilt_accum += prec_rate * dt;
+            const float raw_prec = 1.36f * (0.88f + 0.22f * std::sin(prec_phase * 1.15f)) + ou_prec;
+            const float prec_mag = std::clamp(raw_prec, 0.0f, max_tilt_rate);
+            const float prec_rate = spin_dir * prec_mag;
+            prec_tilt_accum = wrap_2pi(prec_tilt_accum + prec_rate * dt);
             prec_tilt = wrap_pi(prec_tilt + prec_rate * dt);
             tilt = prec_tilt;
             d_tilt = prec_rate;
-            use_angle = angle - prec_tilt_accum;
-            use_omega = omega - prec_rate;
+            use_angle = wrap_pi(angle - prec_tilt_accum);
+            const float raw_use_omega = omega - prec_rate;
+            const float min_use_omega = omega_mag * 0.45f;
+            use_omega = (raw_use_omega * spin_dir < min_use_omega) ? (spin_dir * min_use_omega) : raw_use_omega;
 
-            const float osc_mul = 0.92f + 0.14f * std::sin(prec_phase * 1.75f) + ou_asp;
-            const float d_osc_mul = 0.14f * 1.75f * std::cos(prec_phase * 1.75f);
-            aspect = std::clamp(aspect_clamped * osc_mul, 0.24f, 0.92f);
-            d_aspect = aspect_clamped * d_osc_mul;
+            const bool is_round = (aspect_clamped >= 0.98f);
+            const float osc_amp = is_round ? 0.0f : (0.14f * circle_stab);
+            const float osc_mul = is_round ? 1.0f : (0.92f + osc_amp * std::sin(prec_phase * 1.75f) + ou_asp);
+            const float d_osc_mul = is_round ? 0.0f : (osc_amp * 1.75f * std::cos(prec_phase * 1.75f));
+            aspect = std::clamp(aspect_clamped * osc_mul, 0.24f, 1.00f);
+            d_aspect = (aspect > 0.24f && aspect < 1.00f) ? (aspect_clamped * d_osc_mul) : 0.0f;
 
             rad_mul = std::clamp(1.0f + ou_rad, 0.80f, 1.22f);
-            const float prec_env = smootherstep01(orbit_elapsed / 0.28f);
-            off_lx_n = 0.08f * hand_sign * std::sin(prec_phase * 0.95f) * prec_env + ou_cx;
-            off_ly_n = 0.12f * std::cos(prec_phase * 0.72f) * prec_env + ou_cy;
-            d_off_lx_n = 0.08f * hand_sign * 0.95f * std::cos(prec_phase * 0.95f) * prec_env;
-            d_off_ly_n = -0.12f * 0.72f * std::sin(prec_phase * 0.72f) * prec_env;
+            off_lx_n = 0.08f * hand_sign * std::sin(prec_phase * 0.95f) * env_in * circle_stab + ou_cx;
+            off_ly_n = 0.12f * std::cos(prec_phase * 0.72f) * env_in * circle_stab + ou_cy;
+            d_off_lx_n = 0.08f * hand_sign * 0.95f * std::cos(prec_phase * 0.95f) * env_in * circle_stab;
+            d_off_ly_n = -0.12f * 0.72f * std::sin(prec_phase * 0.72f) * env_in * circle_stab;
             out.plane_idx = 0;
         }
         else
         {
             // Multi-Axis Sphere (Gambar 6): randomized plane order & per-visit jittered axes
             plane_timer += dt;
-            rev_accum += std::fabs(omega) * dt / 6.28318530f;
+            rev_accum += omega_mag * dt / 6.28318530f;
 
             const SpinnerOrbitPlane &p0 = get_plane(plane_from);
             const SpinnerOrbitPlane &p1 = get_plane(plane_to);
@@ -360,20 +383,22 @@ struct SpinnerOrbitState
             const float t1 = p1.tilt_rad * hand_sign + to_tilt_j;
             const float d_t = wrap_pi(t1 - t0);
 
-            const float a0 = std::clamp(aspect_clamped * p0.aspect_mul * from_asp_j, 0.24f, 0.92f);
-            const float a1 = std::clamp(aspect_clamped * p1.aspect_mul * to_asp_j, 0.24f, 0.92f);
+            const float pm0 = (aspect_clamped >= 0.98f) ? 1.0f : p0.aspect_mul;
+            const float pm1 = (aspect_clamped >= 0.98f) ? 1.0f : p1.aspect_mul;
+            const float a0 = std::clamp(aspect_clamped * pm0 * from_asp_j, 0.24f, 1.00f);
+            const float a1 = std::clamp(aspect_clamped * pm1 * to_asp_j, 0.24f, 1.00f);
             const float r0 = std::clamp(from_rad_j, 0.78f, 1.24f);
             const float r1 = std::clamp(to_rad_j, 0.78f, 1.24f);
-            const float ox0 = p0.off_lx_n * hand_sign + from_ox_j;
-            const float ox1 = p1.off_lx_n * hand_sign + to_ox_j;
-            const float oy0 = p0.off_ly_n + from_oy_j;
-            const float oy1 = p1.off_ly_n + to_oy_j;
+            const float ox0 = (p0.off_lx_n * hand_sign + from_ox_j) * circle_stab;
+            const float ox1 = (p1.off_lx_n * hand_sign + to_ox_j) * circle_stab;
+            const float oy0 = (p0.off_ly_n + from_oy_j) * circle_stab;
+            const float oy1 = (p1.off_ly_n + to_oy_j) * circle_stab;
 
             if (plane_timer < hold_dur && rev_accum < hold_rev_target)
             {
                 tilt = t0;
                 d_tilt = 0.0f;
-                aspect = std::clamp(a0 + aspect_clamped * ou_asp * 0.65f, 0.24f, 0.92f);
+                aspect = std::clamp(a0 + aspect_clamped * ou_asp * 0.65f, 0.24f, 1.00f);
                 rad_mul = std::clamp(r0 + ou_rad, 0.78f, 1.24f);
                 off_lx_n = ox0 + ou_cx;
                 off_ly_n = oy0 + ou_cy;
@@ -384,7 +409,9 @@ struct SpinnerOrbitState
                 if (plane_timer < hold_dur)
                     plane_timer = hold_dur;
 
-                const float u = (plane_timer - hold_dur) / (std::max)(morph_dur, 0.08f);
+                // Ensure plane morph speed never exceeds safe fraction of spin speed (prevents reversal)
+                const float eff_morph_dur = (std::max)((std::max)(morph_dur, 0.08f), std::fabs(d_t) * 1.875f / max_tilt_rate);
+                const float u = (plane_timer - hold_dur) / eff_morph_dur;
                 if (u >= 1.0f)
                 {
                     plane_from = plane_to;
@@ -404,22 +431,23 @@ struct SpinnerOrbitState
                     morph_dur = 0.18f + next_u() * 0.26f;
 
                     const SpinnerOrbitPlane &pn = get_plane(plane_from);
+                    const float pmn = (aspect_clamped >= 0.98f) ? 1.0f : pn.aspect_mul;
                     tilt = pn.tilt_rad * hand_sign + from_tilt_j;
-                    aspect = std::clamp(aspect_clamped * pn.aspect_mul * from_asp_j + aspect_clamped * ou_asp * 0.65f, 0.24f, 0.92f);
+                    aspect = std::clamp(aspect_clamped * pmn * from_asp_j + aspect_clamped * ou_asp * 0.65f, 0.24f, 1.00f);
                     rad_mul = std::clamp(from_rad_j + ou_rad, 0.78f, 1.24f);
-                    off_lx_n = pn.off_lx_n * hand_sign + from_ox_j + ou_cx;
-                    off_ly_n = pn.off_ly_n + from_oy_j + ou_cy;
+                    off_lx_n = (pn.off_lx_n * hand_sign + from_ox_j) * circle_stab + ou_cx;
+                    off_ly_n = (pn.off_ly_n + from_oy_j) * circle_stab + ou_cy;
                     out.plane_idx = plane_from;
                 }
                 else
                 {
                     const float s = smootherstep01(u);
-                    const float ds_dt = dsmootherstep01(u) / (std::max)(morph_dur, 0.08f);
+                    const float ds_dt = dsmootherstep01(u) / eff_morph_dur;
                     tilt = wrap_pi(t0 + d_t * s);
                     d_tilt = d_t * ds_dt;
 
-                    aspect = std::clamp(a0 + (a1 - a0) * s + aspect_clamped * ou_asp * 0.65f, 0.24f, 0.92f);
-                    d_aspect = (a1 - a0) * ds_dt;
+                    aspect = std::clamp(a0 + (a1 - a0) * s + aspect_clamped * ou_asp * 0.65f, 0.24f, 1.00f);
+                    d_aspect = (aspect > 0.24f && aspect < 1.00f) ? ((a1 - a0) * ds_dt) : 0.0f;
                     rad_mul = std::clamp(r0 + (r1 - r0) * s + ou_rad, 0.78f, 1.24f);
 
                     off_lx_n = ox0 + (ox1 - ox0) * s + ou_cx;
@@ -433,19 +461,20 @@ struct SpinnerOrbitState
 
         // Strict center containment invariant: 0.56 < min_r_mod (0.72), so true spinner center
         // (cx, cy) ALWAYS stays inside even on the most distorted/shifted organic loop.
+        const float max_off_norm = 0.56f * circle_stab;
         const float off_norm = std::sqrt(off_lx_n * off_lx_n + off_ly_n * off_ly_n);
-        if (off_norm > 0.56f && off_norm > 1.0e-5f)
+        if (off_norm > max_off_norm && off_norm > 1.0e-5f)
         {
-            const float sc = 0.56f / off_norm;
+            const float sc = max_off_norm / off_norm;
             off_lx_n *= sc;
             off_ly_n *= sc;
             d_off_lx_n *= sc;
             d_off_ly_n *= sc;
         }
 
-        const float rx = (std::max)(12.5f * (std::max)(scale, 0.01f), base_rx * rad_mul);
-        const float ry = std::clamp(rx * aspect, min_ry, rx * 0.96f);
-        const float d_ry = (rx * aspect > min_ry && rx * aspect < rx * 0.96f) ? (rx * d_aspect) : 0.0f;
+        const float rx = (std::max)(r_floor, base_rx * rad_mul);
+        const float ry = std::clamp(rx * aspect, min_ry, rx);
+        const float d_ry = (rx * aspect > min_ry && rx * aspect < rx) ? (rx * d_aspect) : 0.0f;
 
         // Asymmetric multi-harmonic contour distortion (egg, squash, rounded-triangle, subtle kink)
         const float t1 = use_angle + ph1;
@@ -455,13 +484,12 @@ struct SpinnerOrbitState
         const float harm = h1 * std::cos(t1) + h2 * std::cos(t2) + h3 * std::sin(t3) + h4 * std::sin(t4);
         const float d_harm_da = -h1 * std::sin(t1) - 2.0f * h2 * std::sin(t2) + 3.0f * h3 * std::cos(t3) + 4.0f * h4 * std::cos(t4);
 
-        const float raw_r_mod = local_r_mod_in + harm;
+        const float raw_r_mod = 1.0f + (local_r_mod_in - 1.0f) * env_in * circle_stab + harm;
         const float r_mod = std::clamp(raw_r_mod, 0.72f, 1.28f);
         const float dr_mod_dt = (raw_r_mod > 0.72f && raw_r_mod < 1.28f) ? (d_harm_da * use_omega) : 0.0f;
 
-        // Subtle uneven human wrist pacing (faster on flat straightaways, slightly slower at sharp turnaround tips)
-        const float pacing = 1.0f + mess * (0.14f * std::sin(2.0f * use_angle) - 0.10f * std::cos(2.0f * use_angle));
-        const float vel_omega = use_omega * std::clamp(pacing, 0.78f, 1.24f);
+        // Keep velocity strictly synchronized with actual stepping omega (no spring mismatch)
+        const float vel_omega = use_omega;
 
         const float off_lx = off_lx_n * rx;
         const float off_ly = off_ly_n * ry;
@@ -481,12 +509,35 @@ struct SpinnerOrbitState
         const float wx = lx * ct - ly * st;
         const float wy = lx * st + ly * ct;
 
+        float vx = (dlx * ct - dly * st) - d_tilt * wy;
+        float vy = (dlx * st + dly * ct) + d_tilt * wx;
+
+        // Final monotonic direction invariant: cross(r, v) around true center (cx, cy) must follow spin_dir
+        const float r_sq = wx * wx + wy * wy;
+        if (r_sq > 1.0e-4f)
+        {
+            const float cross_rv = wx * vy - wy * vx;
+            const float min_cross = r_sq * omega_mag * 0.20f;
+            if (cross_rv * spin_dir < min_cross)
+            {
+                const float r_inv = 1.0f / std::sqrt(r_sq);
+                const float rx_u = wx * r_inv;
+                const float ry_u = wy * r_inv;
+                const float tx_u = -ry_u;
+                const float ty_u = rx_u;
+                const float vr = vx * rx_u + vy * ry_u;
+                const float vt = spin_dir * (std::max)(std::sqrt(r_sq) * omega_mag * 0.25f, std::fabs(vx * tx_u + vy * ty_u));
+                vx = rx_u * vr + tx_u * vt;
+                vy = ry_u * vr + ty_u * vt;
+            }
+        }
+
         out.off_wx = off_lx * ct - off_ly * st;
         out.off_wy = off_lx * st + off_ly * ct;
         out.x = cx + wx;
         out.y = cy + wy;
-        out.vx = (dlx * ct - dly * st) - d_tilt * wy;
-        out.vy = (dlx * st + dly * ct) + d_tilt * wx;
+        out.vx = vx;
+        out.vy = vy;
         out.rx = rx;
         out.ry = ry;
         out.tilt = tilt;

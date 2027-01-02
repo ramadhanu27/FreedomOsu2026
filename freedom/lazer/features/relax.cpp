@@ -159,7 +159,7 @@ void update_relax_lazer()
     DWORD fg_pid = 0;
     HWND fg_hwnd = GetForegroundWindow();
     const bool osu_focused = (fg_hwnd != NULL) && (GetWindowThreadProcessId(fg_hwnd, &fg_pid), fg_pid == GetCurrentProcessId());
-    if (!cfg_relax_lock || !cfg_relax_key_sim_lazer || !osu_focused || ImGui::GetIO().WantCaptureMouse)
+    if (!cfg_relax_lock || !cfg_relax_key_sim_lazer || !osu_focused || ImGui::GetIO().WantCaptureMouse || ImGui::GetIO().WantCaptureKeyboard)
     {
         relax_lazer_release_key();
         prev_hit_seq = cur_seq;

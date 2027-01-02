@@ -145,13 +145,6 @@ int main(int, char**)
         FR_INFO("%s %d\n", "Test Log", i);
     FR_ERROR("test error");
 
-    ImFontConfig config;
-    config.OversampleH = config.OversampleV = 1;
-    config.PixelSnapH = true;
-    config.GlyphRanges = io.Fonts->GetGlyphRangesCyrillic();
-    config.SizePixels = 20;
-    ImFont *debug_font = io.Fonts->AddFontFromMemoryCompressedBase85TTF(victor_mono_font_compressed_data_base85, 20, &config);
-
     // Main loop
 #ifdef __EMSCRIPTEN__
     // For an Emscripten build we are disabling file-system access, so let's not attempt to do a fopen() of the imgui.ini file.

@@ -82,7 +82,7 @@ void process_hitobject()
             DWORD fg_pid = 0;
             HWND fg_hwnd = GetForegroundWindow();
             bool osu_focused = (fg_hwnd != NULL) && (GetWindowThreadProcessId(fg_hwnd, &fg_pid), fg_pid == GetCurrentProcessId());
-            const bool active_focus = !ImGui::GetIO().WantCaptureMouse && osu_focused;
+            const bool active_focus = !ImGui::GetIO().WantCaptureMouse && !ImGui::GetIO().WantCaptureKeyboard && osu_focused;
 
             // 1. Update Aimbot first so Relax sees current-frame FIFO cursor coordinates
             bool was_clicked_before = false;
@@ -141,22 +141,16 @@ void process_hitobject()
                     }
                     else
                     {
-                        const float late_bias = (cfg_relax_timing_offset > 0.0f) ? cfg_relax_timing_offset : 0.0f;
-                        int32_t relax_hold_ms = (int32_t)(ImClamp(late_bias + cfg_relax_timing_spread * 0.55f + 24.0f, 20.0f, 70.0f) * rate);
-                        if (circle.planned_hit_off_ms > 0)
-                        {
-                            const int32_t planned_hold = circle.planned_hit_off_ms + (int32_t)(14.0f * rate);
-                            if (planned_hold > relax_hold_ms)
-                                relax_hold_ms = planned_hold;
-                        }
+                        // Keep aimbot hold decoupled from Relax Humanize Accuracy / large Timing Offset
+                        // so cursor never sticks to an old circle then whips to the next note
+                        const float late_bias = ImClamp(cfg_relax_timing_offset, 0.0f, 14.0f);
+                        int32_t relax_hold_ms = (int32_t)(ImClamp(late_bias + cfg_relax_timing_spread * 0.40f + 16.0f, 18.0f, 45.0f) * rate);
                         if (current_beatmap.hit_object_idx + 1 < current_beatmap.hit_objects.size())
                         {
                             const int32_t gap_ms = current_beatmap.hit_objects[current_beatmap.hit_object_idx + 1].start_time - circle.end_time;
-                            const int32_t max_gap_hold = (gap_ms > (int32_t)(28.0f * rate)) ? (gap_ms - (int32_t)(14.0f * rate)) : 0;
                             const int32_t normal_cap = (gap_ms > (int32_t)(28.0f * rate)) ? (int32_t)(gap_ms * 0.35f) : 0;
-                            const int32_t effective_cap = (circle.planned_hit_off_ms > 0) ? max_gap_hold : normal_cap;
-                            if (relax_hold_ms > effective_cap)
-                                relax_hold_ms = effective_cap;
+                            if (relax_hold_ms > normal_cap)
+                                relax_hold_ms = normal_cap;
                         }
                         advance_time += relax_hold_ms;
                     }
@@ -177,5 +171,6 @@ void process_hitobject()
     else
     {
         relax_release_active_key();
+        replay_release_keys();
     }
 }

@@ -3,6 +3,7 @@
 #include "features/idle_bot.h"
 #include "features/replay_motion.h"
 #include "features/spinner_orbit.h"
+#include "features/cursor_motion.h"
 
 #include <algorithm>
 #include <cmath>
@@ -33,6 +34,8 @@ static Vector2<float> prev_base_target(-1e6f, -1e6f);
 static float active_move_duration = 0.15f;
 static bool path_initialized = false;
 static bool was_idling = false;
+static CursorMotionEngine legacy_motion;
+static CursorPhase legacy_phase = CursorPhase::Intro;
 
 static Vector2<float> last_aim_screen_pos(.0f, .0f);
 
@@ -117,6 +120,9 @@ static float spinner_cur_r_pf = 0.0f;
 static float spinner_entry_omega = 0.0f;
 static Vector2<float> spinner_cur_pf(.0f, .0f);
 static Vector2<float> spinner_vel_pf(.0f, .0f);
+static Vector2<float> spinner_err_pf(.0f, .0f);
+static Vector2<float> spinner_verr_pf(.0f, .0f);
+static bool spinner_err_init = false;
 static SpinnerOrbitState spinner_orbit;
 static float cur_path_skew = 0.0f;
 
@@ -265,6 +271,14 @@ static inline float smootherstep(float t)
     if (t <= 0.0f) return 0.0f;
     if (t >= 1.0f) return 1.0f;
     return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
+}
+
+static inline float wrap_2pi(float a)
+{
+    constexpr float TWO_PI = 6.28318530f;
+    a = std::fmod(a, TWO_PI);
+    if (a < 0.0f) a += TWO_PI;
+    return a;
 }
 
 // Asymmetric Fitts's-Law ballistic flick tuned for Pen Tablet (Hover/Drag) vs Mouse
@@ -600,6 +614,9 @@ static bool try_update_stream_ribbon(const Vector2<float> &cursor_pos, int32_t a
     target_offset = cur_off;
     prev_base_target = p1.position;
     settled_wait_time = 0.0f;
+    legacy_motion.sync_with_vel(pos.x + stream_entry_err_screen.x, pos.y + stream_entry_err_screen.y,
+                                prev_exit_vel_screen.x, prev_exit_vel_screen.y);
+    legacy_motion.phase = CursorPhase::Active;
 
     move_aim_cursor(pos.x + stream_entry_err_screen.x + trem_scr.x,
                     pos.y + stream_entry_err_screen.y + trem_scr.y);
@@ -622,7 +639,11 @@ static void init_path(const Vector2<float> &cursor_pos, const Vector2<float> &ba
     const bool is_mouse = eff_tr.is_mouse;
     const bool is_hover = eff_tr.is_hover;
     const float radius_pf = get_safe_hit_radius_pf();
-    const float safe_offset_pf = radius_pf * 0.70f;
+    const float ratio_pf = (playfield_ratio > 0.1f) ? playfield_ratio : 1.0f;
+    const CursorMotionParams safe_p = sanitize_cursor_params(
+        eff_tr.arc_strength, eff_tr.overshoot_pct, cfg_aimbot_random_offset,
+        radius_pf, (cfg_aimbot_pivot_style != 0), is_mouse, is_hover, 1.0f);
+    const float safe_offset_pf = safe_p.safe_offset_max;
     const size_t idx = current_beatmap.hit_object_idx;
     const bool has_cur = current_beatmap.ready && idx < current_beatmap.hit_objects.size();
 
@@ -710,8 +731,8 @@ static void init_path(const Vector2<float> &cursor_pos, const Vector2<float> &ba
                 rx = radius * cosf(angle);
                 ry = radius * sinf(angle);
             }
-            target_offset.x = 0.35f * target_offset.x + 0.65f * rx;
-            target_offset.y = 0.35f * target_offset.y + 0.65f * ry;
+            target_offset.x = 0.45f * target_offset.x + 0.55f * rx;
+            target_offset.y = 0.45f * target_offset.y + 0.55f * ry;
         }
 
         // Guarantee landing offset stays strictly inside the current CS radius
@@ -791,10 +812,10 @@ static void init_path(const Vector2<float> &cursor_pos, const Vector2<float> &ba
     const float variance = 0.93f + 0.14f * next_rand_unit();
     const float ballistic_duration = ImClamp(estimate_ballistic_duration_sec(travel_pf_dist, radius_pf, rate) * eff_style.pace_mul * variance, 0.045f, 0.26f);
 
-    const float planned_early_ms = (cfg_relax_lock && has_cur && current_beatmap.hit_objects[idx].planned_hit_off_ms < 0)
-        ? (-(float)current_beatmap.hit_objects[idx].planned_hit_off_ms / (std::max)(rate, 0.4f))
+    // Keep aimbot timing completely decoupled from Relax Humanize Accuracy (no whipping/freezing on early rolls)
+    const float early_bias_ms = (cfg_relax_lock && cfg_relax_timing_offset < 0.0f)
+        ? ImClamp(-cfg_relax_timing_offset, 0.0f, 14.0f)
         : 0.0f;
-    const float early_bias_ms = (cfg_relax_lock && cfg_relax_timing_offset < 0.0f) ? (-cfg_relax_timing_offset) : 0.0f;
     if (cur_stream_sync)
     {
         active_move_duration = ((float)(stream_t1_ms - stream_t0_ms) / 1000.0f) / rate;
@@ -807,8 +828,6 @@ static void init_path(const Vector2<float> &cursor_pos, const Vector2<float> &ba
         float margin_ms = next_tight ? 0.0f : (cfg_relax_lock && cfg_relax_timing_spread > 0.0f
             ? ImClamp(cfg_relax_timing_spread * 0.40f + early_bias_ms, 8.0f, 26.0f)
             : ImClamp(8.0f + early_bias_ms, 8.0f, 20.0f));
-        if (planned_early_ms > 12.0f && margin_ms < planned_early_ms + 8.0f)
-            margin_ms = planned_early_ms + 8.0f;
         float max_safe_duration = ((float)(time_left_ms - (int32_t)(margin_ms * rate)) / 1000.0f) / rate;
         if (max_safe_duration < 0.025f)
             max_safe_duration = 0.025f;
@@ -830,8 +849,6 @@ static void init_path(const Vector2<float> &cursor_pos, const Vector2<float> &ba
         float margin_ms = (cfg_relax_lock && cfg_relax_timing_spread > 0.0f)
             ? ImClamp(cfg_relax_timing_spread * 0.25f + 6.0f + early_bias_ms, 8.0f, 22.0f)
             : ImClamp(8.0f + early_bias_ms, 8.0f, 18.0f);
-        if (planned_early_ms > 12.0f && margin_ms < planned_early_ms + 8.0f)
-            margin_ms = planned_early_ms + 8.0f;
         const float min_human_dur = (travel_pf_dist > 24.0f) ? ImClamp(travel_pf_dist / 2450.0f, 0.048f, 0.24f) : 0.032f;
         float max_safe_duration = ((float)(time_left_ms - (int32_t)(margin_ms * rate)) / 1000.0f) / rate;
         if (max_safe_duration < 0.028f)
@@ -839,8 +856,8 @@ static void init_path(const Vector2<float> &cursor_pos, const Vector2<float> &ba
         // On tight DT jumps, allow finishing on time instead of forcing min_human_dur > max_safe_duration
         const float eff_min_dur = (min_human_dur < max_safe_duration) ? min_human_dur : max_safe_duration;
 
-        // Uniform continuous glide (~97% of real remaining time) matches DT's non-stopping flow across NoMod, DT, and HT
-        const float continuous_dur = (max_safe_duration > 0.03f) ? (max_safe_duration * 0.97f) : max_safe_duration;
+        // Minimum-jerk continuous glide (~94% of real remaining time) matches DT's non-stopping flow across NoMod, DT, and HT
+        const float continuous_dur = (max_safe_duration > 0.03f) ? (max_safe_duration * 0.94f) : max_safe_duration;
         const float desired_duration = (continuous_dur > ballistic_duration) ? continuous_dur : ballistic_duration;
         active_move_duration = (desired_duration < max_safe_duration) ? desired_duration : max_safe_duration;
         active_move_duration = ImClamp(active_move_duration, eff_min_dur, 1.35f);
@@ -1020,10 +1037,10 @@ static void init_path(const Vector2<float> &cursor_pos, const Vector2<float> &ba
                 const float pf_ny = pf_ux;
                 const float radial_align = rux * pf_nx + ruy * pf_ny;
                 const float geom_sagitta_ratio = (travel_pf_dist / (7.5f * (std::max)(r_len, 240.0f))) * radial_align;
-                const float organic_var = (next_rand_unit() - 0.5f) * (is_arm ? 0.022f : 0.036f);
+                const float organic_var = (next_rand_unit() - 0.5f) * (is_arm ? 0.018f : 0.028f);
                 const float pivot_bow_scale = is_arm ? 0.58f : (is_mouse ? 0.72f : 0.92f);
-                const float max_bow = is_arm ? 0.060f : 0.105f;
-                const float bow_ratio = ImClamp((geom_sagitta_ratio * 1.25f * pivot_bow_scale + organic_var) * (arc_factor / 0.12f), -max_bow, max_bow);
+                const float max_bow = safe_p.safe_bow_ratio;
+                const float bow_ratio = ImClamp((geom_sagitta_ratio * 1.15f * pivot_bow_scale + organic_var) * (max_bow / 0.082f), -max_bow, max_bow);
                 const float lat = dist * bow_ratio * 2.6f;
                 tangent_m0.x += px * lat;
                 tangent_m0.y += py * lat;
@@ -1045,16 +1062,15 @@ static void init_path(const Vector2<float> &cursor_pos, const Vector2<float> &ba
         clamp_tangent_length(tangent_m1, max_tangent);
 
         // Snap & Bounce micro-overshoot scaled by actual cursor speed (pf/s) for DT / NoMod parity
-        const float overshoot_cfg = ImClamp(eff_style.overshoot_pct / 100.0f, 0.0f, 1.0f);
+        const float overshoot_cfg = safe_p.safe_overshoot_gain;
         const float cur_spd_pf = (active_move_duration > 0.02f) ? (travel_pf_dist / active_move_duration) : 0.0f;
-        const float fast_flick_scale = ImClamp((cur_spd_pf - 650.0f) / 700.0f, 0.0f, 1.0f);
-        if (!is_spinner_target && overshoot_cfg > 0.01f && fast_flick_scale > 0.05f && travel_pf_dist > 82.0f)
+        const float fast_flick_scale = ImClamp((cur_spd_pf - 700.0f) / 720.0f, 0.0f, 1.0f);
+        if (!is_spinner_target && overshoot_cfg > 0.01f && fast_flick_scale > 0.05f && travel_pf_dist > 88.0f)
         {
-            const float dist_weight = ImClamp((travel_pf_dist - 82.0f) / 210.0f, 0.0f, 1.0f);
-            const float turn_boost = (dir_dot < 0.2f) ? (1.0f + (0.2f - dir_dot) * 0.35f) : 1.0f;
-            const float style_boost = is_mouse ? 0.65f : (is_hover ? 1.18f : 0.78f);
-            const float raw_ov_pf = travel_pf_dist * (0.022f + 0.045f * overshoot_cfg) * dist_weight * turn_boost * style_boost * fast_flick_scale * (0.75f + 0.50f * next_rand_unit());
-            const float max_ov_pf = radius_pf * 0.44f;
+            const float dist_weight = ImClamp((travel_pf_dist - 88.0f) / 210.0f, 0.0f, 1.0f);
+            const float turn_boost = (dir_dot < 0.2f) ? (1.0f + (0.2f - dir_dot) * 0.30f) : 1.0f;
+            const float raw_ov_pf = travel_pf_dist * (0.018f + 0.036f * overshoot_cfg) * dist_weight * turn_boost * fast_flick_scale * (0.75f + 0.50f * next_rand_unit());
+            const float max_ov_pf = safe_p.safe_overshoot_max;
             const float ov_pf = (raw_ov_pf < max_ov_pf) ? raw_ov_pf : max_ov_pf;
             const float lateral_err = (next_rand_unit() - 0.5f) * 0.28f;
             const float ov_screen = ov_pf * ((playfield_ratio > 0.1f) ? playfield_ratio : 1.0f);
@@ -1095,6 +1111,9 @@ static void init_path(const Vector2<float> &cursor_pos, const Vector2<float> &ba
         has_stream_knot_pos = false;
     }
 
+    (void)ratio_pf;
+    if (!legacy_motion.initialized)
+        legacy_motion.sync(start_pos.x, start_pos.y);
     path_initialized = true;
 }
 
@@ -1115,34 +1134,68 @@ static inline void move_mouse_to_target(const Vector2<float> &target, const Vect
 
     const float radius_pf = get_safe_hit_radius_pf();
     const float max_total_pf = radius_pf * 0.84f;
+    const float ratio = (playfield_ratio > 0.1f) ? playfield_ratio : 1.0f;
+    const float safe_max_spd = 3600.0f * ratio;
 
     const bool sync_active = cur_stream_sync && (stream_t1_ms > stream_t0_ms) && (audio_time < stream_t1_ms);
     if (sync_active || (active_move_duration > 0.0f && elapsed_lerp < active_move_duration))
     {
         settled_wait_time = 0.0f;
-        elapsed_lerp += frame_dt;
+        const float step_dt = (active_move_duration > 0.0f && active_move_duration < 0.14f) ? ImMin(frame_dt, 0.028f) : frame_dt;
+        elapsed_lerp += step_dt;
         float raw_t = cur_stream_sync
             ? ImClamp((float)(audio_time - stream_t0_ms) / (float)((stream_t1_ms > stream_t0_ms) ? (stream_t1_ms - stream_t0_ms) : 1), 0.0f, 1.0f)
-            : ImClamp(elapsed_lerp / active_move_duration, 0.0f, 1.0f);
+            : ImClamp(elapsed_lerp / ImMax(active_move_duration, 0.008f), 0.0f, 1.0f);
 
-        float t;
+        float ref_x = target_on_screen.x, ref_y = target_on_screen.y;
+        float ref_vx = 0.0f, ref_vy = 0.0f;
+        float track_omega = 24.0f;
+
         if (cur_stream_sync)
-            t = raw_t;
+        {
+            eval_hermite_stroke(
+                start_pos.x, start_pos.y, tangent_m0.x, tangent_m0.y,
+                target_on_screen.x, target_on_screen.y, tangent_m1.x, tangent_m1.y,
+                raw_t, 1.0f, active_move_duration,
+                ref_x, ref_y, ref_vx, ref_vy);
+            track_omega = 38.0f;
+        }
         else if (cur_close_flow)
-            t = 0.70f * raw_t + 0.30f * tablet_flick_ease(raw_t, true, active_move_duration);
+        {
+            float s = 0.0f, ds_dt = 0.0f;
+            eval_human_quintic(raw_t, cur_path_skew, true, s, ds_dt);
+            eval_hermite_stroke(
+                start_pos.x, start_pos.y, tangent_m0.x, tangent_m0.y,
+                target_on_screen.x, target_on_screen.y, tangent_m1.x, tangent_m1.y,
+                s, ds_dt, active_move_duration,
+                ref_x, ref_y, ref_vx, ref_vy);
+            track_omega = 32.0f;
+        }
         else
-            t = eval_human_time_curve(raw_t, path_started_in_motion || (active_move_duration < 0.12f), active_move_duration, cur_path_skew);
+        {
+            const bool keep_m = path_started_in_motion || (active_move_duration < 0.12f);
+            float s = 0.0f, ds_dt = 0.0f;
+            eval_human_quintic(raw_t, cur_path_skew, keep_m, s, ds_dt);
+            eval_hermite_stroke(
+                start_pos.x, start_pos.y, tangent_m0.x, tangent_m0.y,
+                target_on_screen.x, target_on_screen.y, tangent_m1.x, tangent_m1.y,
+                s, ds_dt, active_move_duration,
+                ref_x, ref_y, ref_vx, ref_vy);
+            const float ov = overshoot_lobe(raw_t);
+            const float bn = bounce_next_lobe(raw_t);
+            ref_x += cur_overshoot_screen.x * ov + cur_bounce_next_screen.x * bn;
+            ref_y += cur_overshoot_screen.y * ov + cur_bounce_next_screen.y * bn;
+            track_omega = (active_move_duration < 0.14f) ? 32.0f : (keep_m ? 25.0f : 22.0f);
+        }
 
-        const float t2 = t * t;
-        const float t3 = t2 * t;
-        const float h00 = 2.0f * t3 - 3.0f * t2 + 1.0f;
-        const float h10 = t3 - 2.0f * t2 + t;
-        const float h01 = -2.0f * t3 + 3.0f * t2;
-        const float h11 = t3 - t2;
+        legacy_motion.step_track_reference(ref_x, ref_y, ref_vx, ref_vy, track_omega, frame_dt, safe_max_spd);
+        legacy_phase = CursorPhase::Active;
+        prev_exit_vel_screen = Vector2<float>(legacy_motion.vel_x, legacy_motion.vel_y);
+        prev_exit_tangent = prev_exit_vel_screen * ImClamp(active_move_duration, 0.04f, 0.25f);
+        has_prev_tangent = (prev_exit_vel_screen.x * prev_exit_vel_screen.x + prev_exit_vel_screen.y * prev_exit_vel_screen.y) > 16.0f;
 
         const float tremor_scale = cur_close_flow ? 0.20f : (0.15f + 0.85f * smoothstep_unit(raw_t * raw_t));
         Vector2<float> trem_pf = step_pen_tremor_pf(frame_dt, tremor_scale);
-        // Near landing, clamp offset+tremor safely inside current CS radius
         if (raw_t > 0.75f || cur_stream_sync)
         {
             const float tot_x = target_offset.x + trem_pf.x;
@@ -1156,13 +1209,7 @@ static inline void move_mouse_to_target(const Vector2<float> &target, const Vect
             }
         }
         const Vector2<float> trem_screen = pf_delta_to_screen(trem_pf);
-        const float ov = overshoot_lobe(raw_t);
-        const float bn = bounce_next_lobe(raw_t);
-
-        float x = h00 * start_pos.x + h10 * tangent_m0.x + h01 * target_on_screen.x + h11 * tangent_m1.x + cur_overshoot_screen.x * ov + cur_bounce_next_screen.x * bn + trem_screen.x;
-        float y = h00 * start_pos.y + h10 * tangent_m0.y + h01 * target_on_screen.y + h11 * tangent_m1.y + cur_overshoot_screen.y * ov + cur_bounce_next_screen.y * bn + trem_screen.y;
-
-        move_aim_cursor(x, y);
+        move_aim_cursor(legacy_motion.pos_x + trem_screen.x, legacy_motion.pos_y + trem_screen.y);
     }
     else
     {
@@ -1172,25 +1219,25 @@ static inline void move_mouse_to_target(const Vector2<float> &target, const Vect
             prev_stream_active = false;
             has_stream_knot_pos = false;
         }
-        // Decay tangent momentum gently instead of snapping it to zero during short NoMod waits
-        const float tang_decay = std::exp(-3.5f * frame_dt);
-        prev_exit_vel_screen = prev_exit_vel_screen * tang_decay;
-        prev_exit_tangent = prev_exit_tangent * tang_decay;
-        if (settled_wait_time > 0.26f)
-            has_prev_tangent = false;
+        // Smooth critically-damped settle (never hard-snap to target on landing)
+        legacy_motion.step_settle(target_on_screen.x, target_on_screen.y, 20.0f, frame_dt, safe_max_spd);
+        legacy_phase = CursorPhase::Active;
+        prev_exit_vel_screen = Vector2<float>(legacy_motion.vel_x, legacy_motion.vel_y);
+        prev_exit_tangent = prev_exit_vel_screen * 0.14f;
+        has_prev_tangent = (prev_exit_vel_screen.x * prev_exit_vel_screen.x + prev_exit_vel_screen.y * prev_exit_vel_screen.y) > 4.0f;
 
-        Vector2<float> trem_pf = step_pen_tremor_pf(frame_dt, cur_close_flow ? 0.25f : 1.0f);
-        float tot_x = target_offset.x + trem_pf.x;
-        float tot_y = target_offset.y + trem_pf.y;
+        Vector2<float> trem_pf = step_pen_tremor_pf(frame_dt, cur_close_flow ? 0.25f : 0.85f);
+        const float tot_x = target_offset.x + trem_pf.x;
+        const float tot_y = target_offset.y + trem_pf.y;
         const float tot_len = std::sqrt(tot_x * tot_x + tot_y * tot_y);
         if (tot_len > max_total_pf && tot_len > 1e-4f)
         {
             const float sc = max_total_pf / tot_len;
-            tot_x *= sc;
-            tot_y *= sc;
+            trem_pf.x = tot_x * sc - target_offset.x;
+            trem_pf.y = tot_y * sc - target_offset.y;
         }
-        Vector2<float> settled_screen = playfield_to_screen(Vector2<float>(target.x + tot_x, target.y + tot_y));
-        move_aim_cursor(settled_screen.x, settled_screen.y);
+        const Vector2<float> trem_screen = pf_delta_to_screen(trem_pf);
+        move_aim_cursor(legacy_motion.pos_x + trem_screen.x, legacy_motion.pos_y + trem_screen.y);
     }
 }
 
@@ -1299,6 +1346,10 @@ static void update_idle_wander(const Vector2<float> &cursor_pos, const Circle &n
         : 0.28f;
     const Vector2<float> idle_trem = step_pen_tremor_pf(dt, idle_trem_amp);
     Vector2<float> screen_pos = playfield_to_screen(idle_pos_pf + idle_trem);
+    const float r = (playfield_ratio > 0.1f) ? playfield_ratio : 1.0f;
+    Vector2<float> pure_scr = playfield_to_screen(idle_pos_pf);
+    legacy_motion.sync_with_vel(pure_scr.x, pure_scr.y, idle_vel_pf.x * r, idle_vel_pf.y * r);
+    legacy_motion.phase = legacy_phase;
     move_aim_cursor(screen_pos.x, screen_pos.y);
 }
 
@@ -1316,7 +1367,7 @@ void update_aimbot(Circle &circle, const int32_t audio_time)
     DWORD fg_pid = 0;
     HWND fg_hwnd = GetForegroundWindow();
     bool osu_focused = (fg_hwnd != NULL) && (GetWindowThreadProcessId(fg_hwnd, &fg_pid), fg_pid == GetCurrentProcessId());
-    if (ImGui::GetIO().WantCaptureMouse || !osu_focused)
+    if (ImGui::GetIO().WantCaptureMouse || ImGui::GetIO().WantCaptureKeyboard || !osu_focused)
     {
         has_last_aim_pos = false;
         path_initialized = false;
@@ -1332,6 +1383,8 @@ void update_aimbot(Circle &circle, const int32_t audio_time)
         has_stream_knot_pos = false;
         last_aim_update_time = -1.0;
         last_aim_audio_time = INT32_MIN;
+        legacy_motion.reset(CursorPhase::Intro);
+        legacy_phase = CursorPhase::Intro;
         return;
     }
 
@@ -1353,6 +1406,8 @@ void update_aimbot(Circle &circle, const int32_t audio_time)
         prev_stream_active = false;
         stream_ribbon_active = false;
         has_stream_knot_pos = false;
+        legacy_motion.reset(CursorPhase::Intro);
+        legacy_phase = CursorPhase::Intro;
     }
     last_aim_update_time = now;
     last_aim_audio_time = audio_time;
@@ -1361,70 +1416,85 @@ void update_aimbot(Circle &circle, const int32_t audio_time)
 
     // Start moving smoothly as soon as circle is visibly readable (within Cursor Delay window, never before AR preempt!)
     const float visible_lead_ms = get_visible_lead_ms(rate);
-    const float planned_early_s = (cfg_relax_lock && circle.planned_hit_off_ms < 0)
-        ? (-(float)circle.planned_hit_off_ms / (1000.0f * (std::max)(rate, 0.4f)))
+    const float early_bias_s = (cfg_relax_lock && cfg_relax_timing_offset < 0.0f)
+        ? ImClamp(-cfg_relax_timing_offset / 1000.0f, 0.0f, 0.014f)
         : 0.0f;
-    const float early_bias_s = (std::max)(
-        (cfg_relax_lock && cfg_relax_timing_offset < 0.0f) ? (-cfg_relax_timing_offset / 1000.0f) : 0.0f,
-        planned_early_s);
     const float desired_lead_s = ImClamp(get_desired_approach_lead_sec() + early_bias_s + cur_note_lead_jitter_s, 0.24f, 0.90f);
     const float desired_lead_ms = desired_lead_s * 1000.0f * rate;
     int32_t idle_exit_lead_ms = (int32_t)((desired_lead_ms < visible_lead_ms) ? desired_lead_ms : visible_lead_ms);
 
     int32_t gap_from_prev_ms = 100000;
-    bool prev_was_spinner = false;
     if (current_beatmap.ready && current_beatmap.hit_object_idx > 0 && current_beatmap.hit_object_idx < current_beatmap.hit_objects.size())
     {
         const Circle &prev_c = current_beatmap.hit_objects[current_beatmap.hit_object_idx - 1];
         gap_from_prev_ms = circle.start_time - prev_c.end_time;
-        prev_was_spinner = (prev_c.type == HitObjectType::Spinner);
     }
-    bool is_real_break = (current_beatmap.hit_object_idx == 0) ||
-                         (gap_from_prev_ms >= (int32_t)(1200.0f * rate)) ||
-                         (prev_was_spinner && gap_from_prev_ms >= (int32_t)(600.0f * rate));
+    const CursorPhase gap_phase = classify_cursor_phase(
+        current_beatmap.hit_object_idx == 0,
+        (double)gap_from_prev_ms,
+        (double)rate);
+    const bool is_real_break = (gap_phase == CursorPhase::Intro || gap_phase == CursorPhase::Break);
 
     if (!path_initialized && audio_time < circle.start_time - idle_exit_lead_ms)
     {
         stream_ribbon_active = false;
+        legacy_phase = gap_phase;
         if (cfg_aimbot_idle_wander && is_real_break)
         {
             if (has_idle_anchor)
-    {
-        const float sp_len = std::sqrt(short_pause_vel.x * short_pause_vel.x + short_pause_vel.y * short_pause_vel.y);
-        if (sp_len > 8.0f)
-        {
-            prev_exit_vel_screen = short_pause_vel;
-            prev_exit_tangent = short_pause_vel * 0.22f;
-            has_prev_tangent = true;
-        }
-    }
-    has_idle_anchor = false;
+            {
+                const float sp_len = std::sqrt(short_pause_vel.x * short_pause_vel.x + short_pause_vel.y * short_pause_vel.y);
+                if (sp_len > 8.0f)
+                {
+                    prev_exit_vel_screen = short_pause_vel;
+                    prev_exit_tangent = short_pause_vel * 0.22f;
+                    has_prev_tangent = true;
+                }
+            }
+            has_idle_anchor = false;
             was_idling = true;
             update_idle_wander(cursor_pos, circle, audio_time, gap_from_prev_ms, idle_exit_lead_ms, rate, now);
             return;
         }
-        if (!cfg_aimbot_idle_wander)
+
+        if (is_real_break)
         {
             reset_idle_state();
+            legacy_motion.step_hold_stable(cursor_pos.x, cursor_pos.y, gap_phase);
+            has_prev_tangent = false;
+            prev_exit_vel_screen = Vector2<float>(.0f, .0f);
             return;
         }
 
-        // Short rhythm gap (< 1000 ms) between notes: coast smoothly with inertia into organic pen tremor
+        // Short pause (< 1500 ms * rate): smooth inertia deceleration without abrupt stop or uncommanded wander
+        float dt = ImGui::GetIO().DeltaTime;
+        if (dt <= 0.0f || dt > 0.05f) dt = 0.016f;
         if (!has_idle_anchor)
         {
             idle_anchor_pos = cursor_pos;
             short_pause_vel = has_prev_tangent ? (prev_exit_vel_screen * 0.42f) : Vector2<float>(.0f, .0f);
+            legacy_motion.sync_with_vel(cursor_pos.x, cursor_pos.y, short_pause_vel.x, short_pause_vel.y);
             has_idle_anchor = true;
             idle_anchor_elapsed = 0.0f;
         }
-        float dt = ImGui::GetIO().DeltaTime;
-        if (dt <= 0.0f || dt > 0.05f) dt = 0.016f;
         idle_anchor_elapsed += dt;
-        idle_anchor_pos += short_pause_vel * dt;
-        short_pause_vel = short_pause_vel * std::exp(-4.5f * dt);
-        float blend = smootherstep(idle_anchor_elapsed / 0.12f);
-        Vector2<float> trem_screen = pf_delta_to_screen(step_pen_tremor_pf(dt, 0.95f));
-        move_aim_cursor(idle_anchor_pos.x + trem_screen.x * blend, idle_anchor_pos.y + trem_screen.y * blend);
+        legacy_motion.step_short_pause(dt, 0.0f, 0.0f, 0.0f, 0.0f);
+        idle_anchor_pos.x = legacy_motion.pos_x;
+        idle_anchor_pos.y = legacy_motion.pos_y;
+        short_pause_vel.x = legacy_motion.vel_x;
+        short_pause_vel.y = legacy_motion.vel_y;
+        prev_exit_vel_screen = short_pause_vel;
+        has_prev_tangent = (short_pause_vel.x * short_pause_vel.x + short_pause_vel.y * short_pause_vel.y) > 4.0f;
+        if (cfg_aimbot_idle_wander)
+        {
+            float blend = smootherstep(idle_anchor_elapsed / 0.12f);
+            Vector2<float> trem_screen = pf_delta_to_screen(step_pen_tremor_pf(dt, 0.55f));
+            move_aim_cursor(idle_anchor_pos.x + trem_screen.x * blend, idle_anchor_pos.y + trem_screen.y * blend);
+        }
+        else if (has_prev_tangent)
+        {
+            move_aim_cursor(idle_anchor_pos.x, idle_anchor_pos.y);
+        }
         return;
     }
     if (has_idle_anchor)
@@ -1438,11 +1508,16 @@ void update_aimbot(Circle &circle, const int32_t audio_time)
         }
     }
     has_idle_anchor = false;
+    legacy_phase = CursorPhase::Active;
 
     if (was_idling)
     {
-        prev_exit_vel_screen = idle_vel_pf * playfield_ratio;
-        prev_exit_tangent = prev_exit_vel_screen * 0.25f;
+        // Neutralize arbitrary Idle Wander swirl/jump velocity opposing the first circle
+        const Vector2<float> goal_scr = playfield_to_screen(circle.position);
+        const float r = (playfield_ratio > 0.1f) ? playfield_ratio : 1.0f;
+        legacy_motion.damp_velocity_toward(goal_scr.x - cursor_pos.x, goal_scr.y - cursor_pos.y, 0.22f, 0.14f, 450.0f * r);
+        prev_exit_vel_screen = Vector2<float>(legacy_motion.vel_x, legacy_motion.vel_y);
+        prev_exit_tangent = prev_exit_vel_screen * 0.20f;
         float p_len = std::sqrt(prev_exit_tangent.x * prev_exit_tangent.x + prev_exit_tangent.y * prev_exit_tangent.y);
         has_prev_tangent = (p_len > 1.0f);
         reset_idle_state();
@@ -1583,6 +1658,9 @@ void update_aimbot(Circle &circle, const int32_t audio_time)
                 has_prev_tangent = false;
             }
             slider_prev_screen = out_screen;
+            const Vector2<float> pure_sl_scr = playfield_to_screen(slider_cur_pf);
+            legacy_motion.sync_with_vel(pure_sl_scr.x, pure_sl_scr.y, prev_exit_vel_screen.x, prev_exit_vel_screen.y);
+            legacy_phase = CursorPhase::Active;
             move_aim_cursor(out_screen.x, out_screen.y);
         }
     }
@@ -1599,13 +1677,13 @@ void update_aimbot(Circle &circle, const int32_t audio_time)
             spinner_initialized = false;
             if (!spinner_approach_ready)
             {
-                // Approach tangentially onto Spin Radius orbit from current cursor direction
+                // Approach ahead in the spin direction (+spin_dir) so CCW approach curves CCW into orbit (never CW first)
                 Vector2<float> cur_pf = screen_to_playfield(cursor_pos);
                 const float adx = cur_pf.x - center.x;
                 const float ady = cur_pf.y - center.y;
                 const float alen = std::sqrt(adx * adx + ady * ady);
                 float entry_ang = (alen > 6.0f) ? atan2f(ady, adx) : (next_rand_unit() * TWO_PI);
-                entry_ang -= spin_dir * 0.34f;
+                entry_ang += spin_dir * ((alen < base_r * 0.85f) ? 0.25f : 0.34f);
                 spinner_approach_pf = Vector2<float>(center.x + base_r * cosf(entry_ang),
                                                      center.y + base_r * sinf(entry_ang));
                 spinner_approach_ready = true;
@@ -1621,26 +1699,29 @@ void update_aimbot(Circle &circle, const int32_t audio_time)
             if (rate > 1.0f)
                 omega_target *= (1.0f + (rate - 1.0f) * 0.22f); // Gentle physical adrenaline on DT (~1.11x), not 1.5x drill
 
+            const float asp_cfg = ImClamp(cfg_spinner_aspect, 0.25f, 1.00f);
+            const float circle_stab = 1.0f - 0.65f * ImClamp((asp_cfg - 0.78f) / 0.22f, 0.0f, 1.0f);
+
             if (!spinner_initialized)
             {
-                // Roll organic pro pen-tablet spin characteristics once per spinner (tilted oval + slight off-center bias)
                 const float hand_x = (cfg_aimbot_handedness == 0) ? 1.0f : -1.0f;
-                spinner_aspect_base = 0.75f + next_rand_unit() * 0.14f;
+                spinner_aspect_base = asp_cfg;
                 spinner_tilt_base = (cfg_aimbot_handedness == 0)
                     ? (-0.70f + next_rand_unit() * 0.42f)  // Right-handed: -40 to -16 deg
                     : (0.28f + next_rand_unit() * 0.42f);  // Left-handed : +16 to +40 deg
                 spinner_fast_axis = spinner_tilt_base + (next_rand_unit() - 0.5f) * 0.60f;
                 spinner_ramp_dur = 0.28f + next_rand_unit() * 0.12f;
 
+                // Roll bias targets but start all drifts at 0 so frame 0 aligns exactly to live cursor
                 spinner_center_bias_pf = Vector2<float>(
-                    hand_x * (0.18f + 0.16f * next_rand_unit()) * base_r,
-                    (next_rand_unit() - 0.55f) * 0.28f * base_r);
-                spinner_center_drift_pf = spinner_center_bias_pf;
-                spinner_rad_drift = (next_rand_unit() - 0.5f) * base_r * 0.14f;
+                    hand_x * (0.14f + 0.14f * next_rand_unit()) * base_r * circle_stab,
+                    (next_rand_unit() - 0.55f) * 0.24f * base_r * circle_stab);
+                spinner_center_drift_pf = Vector2<float>(.0f, .0f);
+                spinner_rad_drift = 0.0f;
                 spinner_rpm_drift = 0.0f;
                 spinner_tilt_drift = 0.0f;
-                spinner_shape_p1 = (next_rand_unit() - 0.5f) * base_r * 0.08f;
-                spinner_shape_p2 = (next_rand_unit() - 0.5f) * base_r * 0.08f;
+                spinner_shape_p1 = 0.0f;
+                spinner_shape_p2 = 0.0f;
 
                 // Match initial angle & radial distance in the active orbit frame so frame 0 has ~0 px jump
                 Vector2<float> cur_pf = screen_to_playfield(cursor_pos);
@@ -1650,37 +1731,46 @@ void update_aimbot(Circle &circle, const int32_t audio_time)
                 {
                     const float hand_sign = (cfg_aimbot_handedness == 0) ? 1.0f : -1.0f;
                     spinner_orbit.reset_matching_cursor(
-                        cfg_spinner_pattern, rdx, rdy, base_r, cfg_spinner_aspect,
+                        cfg_spinner_pattern, rdx, rdy, base_r, asp_cfg,
                         1.0f, hand_sign, next_rand_unit(), next_rand_unit(),
                         spinner_angle, spinner_entry_r_pf);
                     spinner_cur_r_pf = spinner_entry_r_pf;
                 }
                 else
                 {
-                    spinner_orbit.reset(spinner_tilt_base, cfg_spinner_aspect, next_rand_unit(), next_rand_unit());
-                    rdx = cur_pf.x - (center.x + spinner_center_drift_pf.x);
-                    rdy = cur_pf.y - (center.y + spinner_center_drift_pf.y);
+                    spinner_orbit.reset(spinner_tilt_base, asp_cfg, next_rand_unit(), next_rand_unit());
                     const float ct0 = cosf(spinner_tilt_base);
                     const float st0 = sinf(spinner_tilt_base);
                     const float loc_x = rdx * ct0 + rdy * st0;
-                    const float loc_y = (-rdx * st0 + rdy * ct0) / spinner_aspect_base;
-                    spinner_angle = (loc_x * loc_x + loc_y * loc_y > 9.0f) ? atan2f(loc_y, loc_x) : (next_rand_unit() * TWO_PI);
+                    const float loc_y = (-rdx * st0 + rdy * ct0) / (std::max)(spinner_aspect_base, 0.25f);
+                    const float ellip_r = std::sqrt(loc_x * loc_x + loc_y * loc_y);
+                    spinner_angle = (ellip_r > 1.5f) ? wrap_2pi(atan2f(loc_y, loc_x)) : (next_rand_unit() * TWO_PI);
 
-                    const float actual_r_pf_classic = std::sqrt(rdx * rdx + rdy * rdy);
-                    spinner_entry_r_pf = ImClamp(actual_r_pf_classic, 4.0f, (std::max)(base_r * 3.8f, 240.0f));
+                    spinner_entry_r_pf = ImClamp(ellip_r, 4.0f, (std::max)(base_r * 3.8f, 240.0f));
                     spinner_cur_r_pf = spinner_entry_r_pf;
                 }
 
+                // Strictly align initial angular velocity to spin_dir (never spin CW first then flip CCW)
                 const float actual_r_pf = std::sqrt(rdx * rdx + rdy * rdy);
-
                 const float ratio = (playfield_ratio > 0.1f) ? playfield_ratio : 1.0f;
                 spinner_vel_pf = has_prev_tangent ? (prev_exit_vel_screen * (1.0f / ratio)) : Vector2<float>(.0f, .0f);
                 clamp_tangent_length(spinner_vel_pf, 1400.0f);
                 if (has_prev_tangent && actual_r_pf > 6.0f)
                 {
-                    const float world_ang = atan2f(rdy, rdx);
-                    const float tan_v = spinner_vel_pf.x * (-sinf(world_ang)) + spinner_vel_pf.y * cosf(world_ang);
-                    spinner_entry_omega = ImClamp(tan_v / actual_r_pf, -omega_target * 0.65f, omega_target * 0.90f);
+                    const float r_inv = 1.0f / actual_r_pf;
+                    const float rx_u = rdx * r_inv;
+                    const float ry_u = rdy * r_inv;
+                    const float tx_u = -ry_u; // +angle (CW) tangent in screen Y-down
+                    const float ty_u = rx_u;
+                    const float vr = spinner_vel_pf.x * rx_u + spinner_vel_pf.y * ry_u;
+                    float vt = spinner_vel_pf.x * tx_u + spinner_vel_pf.y * ty_u;
+                    const float signed_omega = (vt / (std::max)(actual_r_pf, 12.0f)) * spin_dir;
+                    spinner_entry_omega = spin_dir * ImClamp(signed_omega, 0.12f * omega_target, 0.90f * omega_target);
+                    // Strip opposite-direction tangential inertia so frame 0 never sweeps CW before turning CCW
+                    if (vt * spin_dir < 0.0f)
+                        vt = 0.0f;
+                    spinner_vel_pf.x = rx_u * vr + tx_u * vt;
+                    spinner_vel_pf.y = ry_u * vr + ty_u * vt;
                 }
                 else
                 {
@@ -1688,15 +1778,19 @@ void update_aimbot(Circle &circle, const int32_t audio_time)
                 }
 
                 const float entry_dist_pf = std::fabs(actual_r_pf - base_r);
-                spinner_entry_dur = ImClamp(0.20f + entry_dist_pf / 520.0f, 0.20f, 0.48f);
+                spinner_entry_dur = ImClamp(0.22f + entry_dist_pf / 500.0f, 0.22f, 0.50f);
 
                 spinner_elapsed = 0.0f;
                 spinner_entry_screen = cursor_pos;
                 spinner_cur_pf = cur_pf;
+                spinner_err_pf = Vector2<float>(.0f, .0f);
+                spinner_verr_pf = Vector2<float>(.0f, .0f);
+                spinner_err_init = false;
                 spinner_initialized = true;
             }
 
             spinner_elapsed += dt;
+            const float spin_env = smootherstep(spinner_elapsed / 0.30f);
 
             // Unconditionally stable Ornstein-Uhlenbeck drift on radius, tilt, center, local shape & RPM
             auto step_ou = [dt](float &val, float mean, float theta, float sigma)
@@ -1705,13 +1799,13 @@ void update_aimbot(Circle &circle, const int32_t audio_time)
                 const float s = sigma * std::sqrt((std::max)(0.0f, 1.0f - e * e));
                 val = mean + (val - mean) * e + next_rand_normal() * s;
             };
-            step_ou(spinner_center_drift_pf.x, spinner_center_bias_pf.x, 1.6f, base_r * 0.16f);
-            step_ou(spinner_center_drift_pf.y, spinner_center_bias_pf.y, 1.6f, base_r * 0.16f);
-            step_ou(spinner_rad_drift, 0.0f, 2.4f, base_r * 0.13f);
-            step_ou(spinner_tilt_drift, 0.0f, 1.5f, 0.15f);
+            step_ou(spinner_center_drift_pf.x, spinner_center_bias_pf.x, 1.6f, base_r * 0.16f * circle_stab);
+            step_ou(spinner_center_drift_pf.y, spinner_center_bias_pf.y, 1.6f, base_r * 0.16f * circle_stab);
+            step_ou(spinner_rad_drift, 0.0f, 2.4f, base_r * 0.13f * circle_stab);
+            step_ou(spinner_tilt_drift, 0.0f, 1.5f, 0.15f * circle_stab);
             step_ou(spinner_rpm_drift, 0.0f, 2.0f, 0.065f);
-            step_ou(spinner_shape_p1, 0.0f, 3.2f, base_r * 0.07f);
-            step_ou(spinner_shape_p2, 0.0f, 3.2f, base_r * 0.07f);
+            step_ou(spinner_shape_p1, 0.0f, 3.2f, base_r * 0.07f * circle_stab);
+            step_ou(spinner_shape_p2, 0.0f, 3.2f, base_r * 0.07f * circle_stab);
 
             // Smoothly transition radial distance from entry position to target Spin Radius (and follow slider updates cleanly)
             if (spinner_elapsed < spinner_entry_dur)
@@ -1724,26 +1818,31 @@ void update_aimbot(Circle &circle, const int32_t audio_time)
                 spinner_cur_r_pf += (base_r - spinner_cur_r_pf) * (1.0f - std::exp(-9.5f * dt));
             }
 
-            const float rx = (std::max)(12.5f, spinner_cur_r_pf + spinner_rad_drift);
-            const float ry = ImClamp(rx * spinner_aspect_base, 12.0f, rx * 0.96f);
+            const float sp_mess = ImClamp(cfg_spinner_imperfection / 100.0f, 0.0f, 1.0f);
+            const float r_floor = (spinner_elapsed < 0.28f) ? 4.0f : 12.5f;
+            const float min_ry = (spinner_elapsed < 0.28f) ? 3.0f : 6.0f;
+            const float eff_rad_drift = spinner_rad_drift * spin_env * sp_mess;
+            const float rx = (std::max)(r_floor, spinner_cur_r_pf + eff_rad_drift);
+            const float ry = ImClamp(rx * asp_cfg, min_ry, rx);
 
-            // Hard invariant: keep true spinner center (256, 192) strictly inside the oval => 100% full revolution count
-            const float max_center_off = 0.46f * (std::min)(rx, ry);
-            const float c_len = std::sqrt(spinner_center_drift_pf.x * spinner_center_drift_pf.x +
-                                          spinner_center_drift_pf.y * spinner_center_drift_pf.y);
+            // Hard invariant: keep true spinner center (256, 192) strictly inside the orbit => 100% full revolution count
+            float eff_dx = spinner_center_drift_pf.x * spin_env * sp_mess;
+            float eff_dy = spinner_center_drift_pf.y * spin_env * sp_mess;
+            const float max_center_off = 0.46f * (std::min)(rx, ry) * circle_stab;
+            const float c_len = std::sqrt(eff_dx * eff_dx + eff_dy * eff_dy);
             if (c_len > max_center_off && c_len > 1e-4f)
             {
                 const float sc = max_center_off / c_len;
-                spinner_center_drift_pf.x *= sc;
-                spinner_center_drift_pf.y *= sc;
+                eff_dx *= sc;
+                eff_dy *= sc;
             }
 
             float local_r_mod = 1.0f + (spinner_shape_p1 * cosf(2.0f * spinner_angle + 0.5f) +
                                         spinner_shape_p2 * sinf(3.0f * spinner_angle - 0.8f)) / (std::max)(spinner_cur_r_pf, 14.0f);
             local_r_mod = ImClamp(local_r_mod, 0.86f, 1.14f);
+            const float eff_r_mod = 1.0f + (local_r_mod - 1.0f) * spin_env * sp_mess;
 
             // Ramp angular velocity smoothly from incoming tangential speed to full RPM
-            const float sp_mess = ImClamp(cfg_spinner_imperfection / 100.0f, 0.0f, 1.0f);
             const float spin_ramp_total = (std::max)(spinner_ramp_dur, spinner_entry_dur * 0.85f);
             const float ramp_frac = smootherstep(spinner_elapsed / spin_ramp_total);
             const float peak_settle = (spinner_elapsed > spin_ramp_total)
@@ -1752,8 +1851,10 @@ void update_aimbot(Circle &circle, const int32_t audio_time)
             const float fatigue = (spinner_elapsed > 2.2f)
                 ? (1.0f - ImClamp((spinner_elapsed - 2.2f) * 0.025f, 0.0f, 0.08f))
                 : 1.0f;
-            const float wrist_rhythm = 1.0f + (0.11f + 0.14f * sp_mess) * cosf(spinner_angle - spinner_fast_axis);
-            const float full_omega = spin_dir * omega_target * peak_settle * fatigue * wrist_rhythm * ImClamp(1.0f + spinner_rpm_drift, 0.86f, 1.14f);
+            const float wrist_rhythm = 1.0f + (0.06f + 0.12f * sp_mess * circle_stab) * cosf(spinner_angle - spinner_fast_axis);
+            // Scale angular speed while spiraling in from far away so linear speed stays natural & never lags across center
+            const float r_speed_scale = ImClamp(base_r / (std::max)(spinner_cur_r_pf, base_r), 0.30f, 1.0f);
+            const float full_omega = spin_dir * omega_target * r_speed_scale * peak_settle * fatigue * wrist_rhythm * ImClamp(1.0f + spinner_rpm_drift * sp_mess, 0.86f, 1.14f);
             const float omega_cur = spinner_entry_omega + (full_omega - spinner_entry_omega) * ramp_frac;
 
             float tvx = 0.0f;
@@ -1767,12 +1868,12 @@ void update_aimbot(Circle &circle, const int32_t audio_time)
                     dt,
                     center.x,
                     center.y,
-                    spinner_cur_r_pf + spinner_rad_drift * (0.25f + 0.75f * sp_mess),
-                    cfg_spinner_aspect,
+                    spinner_cur_r_pf + eff_rad_drift * (0.25f + 0.75f * sp_mess),
+                    asp_cfg,
                     spinner_angle,
                     omega_cur,
                     spin_dir,
-                    1.0f + (local_r_mod - 1.0f) * (0.30f + 0.70f * sp_mess),
+                    eff_r_mod,
                     1.0f,
                     hand_sign,
                     next_rand_unit(),
@@ -1783,50 +1884,57 @@ void update_aimbot(Circle &circle, const int32_t audio_time)
             }
             else
             {
-                const float tilt = spinner_tilt_base + spinner_tilt_drift;
+                const float tilt = spinner_tilt_base + spinner_tilt_drift * spin_env * sp_mess;
                 const float ct = cosf(tilt);
                 const float st = sinf(tilt);
-                const float lx = rx * local_r_mod * cosf(spinner_angle);
-                const float ly = ry * local_r_mod * sinf(spinner_angle);
+                const float ca = cosf(spinner_angle);
+                const float sa = sinf(spinner_angle);
+                const float lx = rx * eff_r_mod * ca;
+                const float ly = ry * eff_r_mod * sa;
 
-                const float dlx = -rx * sinf(spinner_angle);
-                const float dly = ry * cosf(spinner_angle);
+                const float dlx = -rx * eff_r_mod * sa;
+                const float dly = ry * eff_r_mod * ca;
                 tvx = (dlx * ct - dly * st) * omega_cur;
                 tvy = (dlx * st + dly * ct) * omega_cur;
 
                 orbit_pf = Vector2<float>(
-                    center.x + spinner_center_drift_pf.x + (lx * ct - ly * st),
-                    center.y + spinner_center_drift_pf.y + (lx * st + ly * ct));
+                    center.x + eff_dx + (lx * ct - ly * st),
+                    center.y + eff_dy + (lx * st + ly * ct));
             }
 
-            // Soft critically damped capture (4 substeps) eliminates entry snap/yank on spinner start
-            const float cap_omega = (spinner_elapsed < 0.30f) ? 13.5f : 16.5f;
-            const float cap_zeta = 1.0f;
-            const float cap_sdt = dt * 0.25f;
-            for (int s = 0; s < 4; ++s)
+            // Exact analytical critically damped residual spring: zero steady-state lag, exact radius, immune to dt spikes
+            if (!spinner_err_init)
             {
-                const float ax = cap_omega * cap_omega * (orbit_pf.x - spinner_cur_pf.x) - 2.0f * cap_zeta * cap_omega * (spinner_vel_pf.x - tvx);
-                const float ay = cap_omega * cap_omega * (orbit_pf.y - spinner_cur_pf.y) - 2.0f * cap_zeta * cap_omega * (spinner_vel_pf.y - tvy);
-                spinner_vel_pf.x += ax * cap_sdt;
-                spinner_vel_pf.y += ay * cap_sdt;
-                if (spinner_elapsed < 0.28f)
-                    clamp_tangent_length(spinner_vel_pf, 1100.0f);
-                spinner_cur_pf.x += spinner_vel_pf.x * cap_sdt;
-                spinner_cur_pf.y += spinner_vel_pf.y * cap_sdt;
+                spinner_err_pf.x = spinner_cur_pf.x - orbit_pf.x;
+                spinner_err_pf.y = spinner_cur_pf.y - orbit_pf.y;
+                spinner_verr_pf.x = spinner_vel_pf.x - tvx;
+                spinner_verr_pf.y = spinner_vel_pf.y - tvy;
+                spinner_err_init = true;
             }
+            const float cap_omega = (spinner_elapsed < 0.30f) ? 14.0f : 18.0f;
+            const float e_dt = std::exp(-cap_omega * dt);
+            const float c1x = spinner_verr_pf.x + cap_omega * spinner_err_pf.x;
+            const float c1y = spinner_verr_pf.y + cap_omega * spinner_err_pf.y;
+            spinner_err_pf.x = (spinner_err_pf.x + c1x * dt) * e_dt;
+            spinner_err_pf.y = (spinner_err_pf.y + c1y * dt) * e_dt;
+            spinner_verr_pf.x = (spinner_verr_pf.x - cap_omega * c1x * dt) * e_dt;
+            spinner_verr_pf.y = (spinner_verr_pf.y - cap_omega * c1y * dt) * e_dt;
+            spinner_cur_pf.x = orbit_pf.x + spinner_err_pf.x;
+            spinner_cur_pf.y = orbit_pf.y + spinner_err_pf.y;
+            spinner_vel_pf.x = tvx + spinner_verr_pf.x;
+            spinner_vel_pf.y = tvy + spinner_verr_pf.y;
 
-            Vector2<float> trem_pf = step_pen_tremor_pf(dt, 0.38f + 0.55f * sp_mess);
+            Vector2<float> trem_pf = step_pen_tremor_pf(dt, (0.38f + 0.55f * sp_mess) * circle_stab);
             Vector2<float> out_screen = playfield_to_screen(Vector2<float>(spinner_cur_pf.x + trem_pf.x, spinner_cur_pf.y + trem_pf.y));
             move_aim_cursor(out_screen.x, out_screen.y);
 
-            spinner_angle += omega_cur * dt;
-            if (spinner_angle >= TWO_PI)
-                spinner_angle -= TWO_PI;
-            else if (spinner_angle < 0.0f)
-                spinner_angle += TWO_PI;
+            spinner_angle = wrap_2pi(spinner_angle + omega_cur * dt);
 
             const float ratio = (playfield_ratio > 0.1f) ? playfield_ratio : 1.0f;
             prev_exit_vel_screen = Vector2<float>(spinner_vel_pf.x * ratio, spinner_vel_pf.y * ratio);
+            const Vector2<float> pure_sp_scr = playfield_to_screen(spinner_cur_pf);
+            legacy_motion.sync_with_vel(pure_sp_scr.x, pure_sp_scr.y, prev_exit_vel_screen.x, prev_exit_vel_screen.y);
+            legacy_phase = CursorPhase::Active;
             const float tlen = std::sqrt(spinner_vel_pf.x * spinner_vel_pf.x + spinner_vel_pf.y * spinner_vel_pf.y);
             if (tlen > 1.0f)
             {
@@ -1863,6 +1971,8 @@ void aimbot_on_beatmap_load()
         last_aim_update_time = -1.0;
         last_aim_audio_time = INT32_MIN;
         prev_base_target = Vector2<float>(-1e6f, -1e6f);
+        legacy_motion.reset(CursorPhase::Intro);
+        legacy_phase = CursorPhase::Intro;
     }
 }
 
@@ -1895,7 +2005,7 @@ void update_aimbot_outro_idle(const int32_t audio_time)
     DWORD fg_pid = 0;
     HWND fg_hwnd = GetForegroundWindow();
     bool osu_focused = (fg_hwnd != NULL) && (GetWindowThreadProcessId(fg_hwnd, &fg_pid), fg_pid == GetCurrentProcessId());
-    if (ImGui::GetIO().WantCaptureMouse || !osu_focused)
+    if (ImGui::GetIO().WantCaptureMouse || ImGui::GetIO().WantCaptureKeyboard || !osu_focused)
     {
         has_last_aim_pos = false;
         reset_idle_state();

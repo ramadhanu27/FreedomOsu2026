@@ -123,7 +123,7 @@ static int32_t compute_human_timing_offset(const Circle &circle, const size_t id
         next_gap_ms = (float)(current_beatmap.hit_objects[idx + 1].start_time - circle.start_time) / rate;
 
     const float effective_od = get_effective_legacy_od();
-    const float od_hit300_ms = 79.5f - 6.0f * effective_od;
+    const RelaxOdWindows win = compute_osu_od_windows(effective_od);
     float half_spread_ms = (cfg_relax_timing_spread * 0.5f) * rate;
     if (cfg_relax_nerve_drift && current_beatmap.hit_objects.size() >= 10)
     {
@@ -131,9 +131,12 @@ static int32_t compute_human_timing_offset(const Circle &circle, const size_t id
         if (progress > 0.68f)
             half_spread_ms *= (1.0f + ImClamp((progress - 0.68f) / 0.32f, 0.0f, 1.0f) * 0.25f);
     }
-    const float safe_od_half = od_hit300_ms * 0.85f;
-    if (half_spread_ms > safe_od_half)
-        half_spread_ms = safe_od_half;
+    if (circle.type == HitObjectType::Slider)
+    {
+        const float safe_od_half = win.hit300_ms * 0.85f * rate;
+        if (half_spread_ms > safe_od_half)
+            half_spread_ms = safe_od_half;
+    }
 
     const float sym = relax_rand_unit() - relax_rand_unit(); // Triangular [-1, 1]
     float target_off = sym * half_spread_ms;
@@ -161,6 +164,15 @@ static int32_t compute_human_timing_offset(const Circle &circle, const size_t id
                     target_off = max_slider_late;
             }
         }
+    }
+    else
+    {
+        // Allow wide Timing Spread / positive Timing Offset to reach 100 and 50 naturally
+        // while keeping total offset safely inside the outer 50 window (avoid unintended Misses)
+        const float center_bias_f = cfg_relax_timing_offset * rate;
+        const float max_50_safe = (std::max)(win.hit100_ms, win.hit50_ms - 8.0f) * rate;
+        const float clamped_total = ImClamp(center_bias_f + target_off, -max_50_safe, max_50_safe);
+        target_off = clamped_total - center_bias_f;
     }
 
     prev_human_offset_ms = target_off;
@@ -452,7 +464,7 @@ void update_relax_beatmap(const int32_t audio_time)
         {
             const float raw_imp = sample_imperfect_offset_ms(
                 jroll, get_effective_legacy_od(), cfg_relax_miss_bias,
-                relax_rand_unit(), relax_rand_unit(), next_gap_bm_ms);
+                relax_rand_unit(), relax_rand_unit(), next_gap_bm_ms, cfg_relax_timing_offset);
             int32_t target_from_start = (int32_t)std::lround(raw_imp);
             if (last_pressed_start_time != INT32_MIN && circle.start_time > last_pressed_start_time)
             {

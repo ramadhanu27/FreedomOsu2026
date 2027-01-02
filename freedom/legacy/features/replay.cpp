@@ -20,10 +20,37 @@ void init_replay()
     }
 }
 
+static bool g_replay_left_down = false;
+static bool g_replay_right_down = false;
+
+void replay_release_keys()
+{
+    if (g_replay_left_down)
+    {
+        send_keyboard_input(left_click[0], KEYEVENTF_KEYUP);
+        g_replay_left_down = false;
+    }
+    if (g_replay_right_down)
+    {
+        send_keyboard_input(right_click[0], KEYEVENTF_KEYUP);
+        g_replay_right_down = false;
+    }
+}
+
 void update_replay()
 {
     if (cfg_replay_enabled && (cfg_replay_aim || cfg_replay_keys))
     {
+        DWORD fg_pid = 0;
+        HWND fg_hwnd = GetForegroundWindow();
+        const bool osu_focused = (fg_hwnd != NULL) && (GetWindowThreadProcessId(fg_hwnd, &fg_pid), fg_pid == GetCurrentProcessId());
+        const ImGuiIO &io = ImGui::GetIO();
+        if (!osu_focused || io.WantCaptureMouse || io.WantCaptureKeyboard)
+        {
+            replay_release_keys();
+            return;
+        }
+
         int32_t audio_time = *(int32_t *)audio_time_ptr;
 
         if (cfg_replay_aim && (!current_replay.ready || !cfg_replay_keys))
@@ -42,8 +69,6 @@ void update_replay()
         ReplayEntryData &entry = current_replay.current_entry();
         if (audio_time >= (current_replay.replay_ms + entry.ms_since_last_frame))
         {
-            static bool left = false;
-            static bool right = false;
             if (current_replay.entries_idx < current_replay.entries.size())
             {
                 if (cfg_replay_aim && entry.position.x >= 0 && entry.position.y >= 0)
@@ -52,29 +77,29 @@ void update_replay()
                 {
                     if ((entry.keypresses & M1_KEY) || (entry.keypresses & K1_KEY))
                     {
-                        if (!left)
+                        if (!g_replay_left_down)
                         {
                             send_keyboard_input(left_click[0], 0);
-                            left = true;
+                            g_replay_left_down = true;
                         }
                     }
-                    else if (left)
+                    else if (g_replay_left_down)
                     {
                         send_keyboard_input(left_click[0], KEYEVENTF_KEYUP);
-                        left = false;
+                        g_replay_left_down = false;
                     }
                     if ((entry.keypresses & M2_KEY) || (entry.keypresses & K2_KEY))
                     {
-                        if (!right)
+                        if (!g_replay_right_down)
                         {
                             send_keyboard_input(right_click[0], 0);
-                            right = true;
+                            g_replay_right_down = true;
                         }
                     }
-                    else if (right)
+                    else if (g_replay_right_down)
                     {
                         send_keyboard_input(right_click[0], KEYEVENTF_KEYUP);
-                        right = false;
+                        g_replay_right_down = false;
                     }
                 }
                 current_replay.replay_ms += entry.ms_since_last_frame;
@@ -82,18 +107,19 @@ void update_replay()
             }
             else
             {
-                if (cfg_replay_keys)
-                {
-                    if (left)  { send_keyboard_input(left_click[0], KEYEVENTF_KEYUP); left = false; }
-                    if (right) { send_keyboard_input(right_click[0], KEYEVENTF_KEYUP); right = false; }
-                }
+                replay_release_keys();
             }
         }
+    }
+    else
+    {
+        replay_release_keys();
     }
 }
 
 void replay_on_beatmap_load()
 {
+    replay_release_keys();
     if (current_replay.ready)
     {
         current_replay.replay_ms = 0;
@@ -109,6 +135,7 @@ void enable_replay_hooks()
 
 void disable_replay_hooks()
 {
+    replay_release_keys();
     disable_notify_hooks();
     SelectedReplayHook.Disable();
 }
